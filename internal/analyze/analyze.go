@@ -19,6 +19,7 @@ import (
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
+	"golang.org/x/tools/go/types/typeutil"
 
 	"github.com/shibukawa/go-treeshake/internal/fmtspec"
 	"github.com/shibukawa/go-treeshake/internal/graph"
@@ -978,12 +979,113 @@ func globalLinkerName(g *ssa.Global) string {
 type staticRefs struct {
 	an    *purity.Analyzer
 	cache map[*ssa.Function]map[*ssa.Global]bool
+	facts map[*ssa.Function]*fnFacts
+	// methods caches interface method resolution: concrete type ->
+	// method -> implementation (nil: none).
+	methods typeutil.Map
+}
+
+// fnFacts is what refs needs from one function, extracted once.
+type fnFacts struct {
+	globals []*ssa.Global
+	ifaceTs []types.Type
+	invokes []*ssa.CallCommon
+	succ    []*ssa.Function // static callees, closures and invoked function arguments
 }
 
 func newStaticRefs(an *purity.Analyzer) *staticRefs {
-	return &staticRefs{an: an, cache: map[*ssa.Function]map[*ssa.Global]bool{}}
+	return &staticRefs{an: an, cache: map[*ssa.Function]map[*ssa.Global]bool{}, facts: map[*ssa.Function]*fnFacts{}}
 }
 
+func (sr *staticRefs) factsOf(fn *ssa.Function) *fnFacts {
+	if f, ok := sr.facts[fn]; ok {
+		return f
+	}
+	f := &fnFacts{}
+	sr.facts[fn] = f
+	seenG := map[*ssa.Global]bool{}
+	var ops []*ssa.Value
+	for _, b := range fn.Blocks {
+		for _, instr := range b.Instrs {
+			ops = instr.Operands(ops[:0])
+			for _, op := range ops {
+				if op != nil && *op != nil {
+					if g, ok := (*op).(*ssa.Global); ok && !seenG[g] {
+						seenG[g] = true
+						f.globals = append(f.globals, g)
+					}
+				}
+			}
+			if mi, ok := instr.(*ssa.MakeInterface); ok {
+				f.ifaceTs = append(f.ifaceTs, mi.X.Type())
+			}
+			// Only code that may run during initialization matters:
+			// follow calls and function values handed to callees
+			// that invoke them, but not function values that are
+			// merely stored (those run later, if at all, and are
+			// then live in the linker graph).
+			ci, ok := instr.(ssa.CallInstruction)
+			if !ok {
+				continue
+			}
+			c := ci.Common()
+			push := func(v ssa.Value) {
+				switch v := v.(type) {
+				case *ssa.Function:
+					f.succ = append(f.succ, v)
+				case *ssa.MakeClosure:
+					f.succ = append(f.succ, v.Fn.(*ssa.Function))
+				}
+			}
+			if c.IsInvoke() {
+				f.invokes = append(f.invokes, c)
+			} else {
+				push(c.Value)
+			}
+			var calls []bool
+			if callee := c.StaticCallee(); callee != nil && sr.an != nil {
+				if sum := sr.an.Summarize(callee); sum.Unknown == "" {
+					calls = sum.CallsParam
+				}
+			}
+			for i, a := range c.Args {
+				if calls != nil && (i >= len(calls) || !calls[i]) {
+					continue
+				}
+				push(a)
+			}
+		}
+	}
+	return f
+}
+
+// method resolves an interface method call on concrete type t (nil if t does
+// not implement the interface or has no such method).
+func (sr *staticRefs) method(t types.Type, c *ssa.CallCommon) *ssa.Function {
+	var m map[*types.Func]*ssa.Function
+	if v := sr.methods.At(t); v != nil {
+		m = v.(map[*types.Func]*ssa.Function)
+	} else {
+		m = map[*types.Func]*ssa.Function{}
+		sr.methods.Set(t, m)
+	}
+	if fn, ok := m[c.Method]; ok {
+		return fn
+	}
+	var fn *ssa.Function
+	if iface, ok := c.Value.Type().Underlying().(*types.Interface); ok && !types.IsInterface(t) && types.Implements(t, iface) {
+		if sel := sr.an.Prog.MethodSets.MethodSet(t).Lookup(c.Method.Pkg(), c.Method.Name()); sel != nil {
+			fn = sr.an.Prog.MethodValue(sel)
+		}
+	}
+	m[c.Method] = fn
+	return fn
+}
+
+// refs returns the globals statically referenced by code root may run:
+// static calls, closures, function arguments the callee invokes, and
+// interface calls resolved against the concrete types converted to
+// interfaces in that code (a local rapid type analysis).
 func (sr *staticRefs) refs(root *ssa.Function) map[*ssa.Global]bool {
 	if r, ok := sr.cache[root]; ok {
 		return r
@@ -991,11 +1093,16 @@ func (sr *staticRefs) refs(root *ssa.Function) map[*ssa.Global]bool {
 	out := map[*ssa.Global]bool{}
 	seen := map[*ssa.Function]bool{}
 	stack := []*ssa.Function{root}
-	// Local rapid type analysis: interface calls are resolved only against
-	// concrete types converted to interfaces in the code reached so far.
-	ifaceTypes := map[types.Type]bool{}
+	var ifaceTs []types.Type
+	seenT := typeutil.Map{}
 	var invokes []*ssa.CallCommon
-	resolved := map[string]bool{}
+	checked := 0 // invokes[:checked] were checked against every type in ifaceTs[:typesAt]
+	typesAt := 0
+	visit := func(fn *ssa.Function) {
+		if fn != nil && !seen[fn] {
+			stack = append(stack, fn)
+		}
+	}
 	for {
 		for len(stack) > 0 {
 			fn := stack[len(stack)-1]
@@ -1004,78 +1111,33 @@ func (sr *staticRefs) refs(root *ssa.Function) map[*ssa.Global]bool {
 				continue
 			}
 			seen[fn] = true
-			for _, b := range fn.Blocks {
-				for _, instr := range b.Instrs {
-					var ops []*ssa.Value
-					for _, op := range instr.Operands(ops) {
-						if op != nil && *op != nil {
-							if g, ok := (*op).(*ssa.Global); ok {
-								out[g] = true
-							}
-						}
-					}
-					if mi, ok := instr.(*ssa.MakeInterface); ok {
-						ifaceTypes[mi.X.Type()] = true
-					}
-					// Only code that may run during initialization
-					// matters: follow calls and function values handed
-					// to callees that invoke them, but not function
-					// values that are merely stored (those run later, if
-					// at all, and are then live in the linker graph).
-					ci, ok := instr.(ssa.CallInstruction)
-					if !ok {
-						continue
-					}
-					c := ci.Common()
-					push := func(v ssa.Value) {
-						switch v := v.(type) {
-						case *ssa.Function:
-							stack = append(stack, v)
-						case *ssa.MakeClosure:
-							stack = append(stack, v.Fn.(*ssa.Function))
-						}
-					}
-					if c.IsInvoke() {
-						invokes = append(invokes, c)
-					} else {
-						push(c.Value)
-					}
-					var calls []bool
-					if callee := c.StaticCallee(); callee != nil && sr.an != nil {
-						if sum := sr.an.Summarize(callee); sum.Unknown == "" {
-							calls = sum.CallsParam
-						}
-					}
-					for i, a := range c.Args {
-						if calls != nil && (i >= len(calls) || !calls[i]) {
-							continue
-						}
-						push(a)
-					}
+			f := sr.factsOf(fn)
+			for _, g := range f.globals {
+				out[g] = true
+			}
+			for _, t := range f.ifaceTs {
+				if seenT.At(t) == nil {
+					seenT.Set(t, true)
+					ifaceTs = append(ifaceTs, t)
 				}
+			}
+			invokes = append(invokes, f.invokes...)
+			for _, s := range f.succ {
+				visit(s)
 			}
 		}
-		// Resolve interface calls against the types seen.
-		for _, c := range invokes {
-			iface, ok := c.Value.Type().Underlying().(*types.Interface)
-			if !ok {
-				continue
+		// Resolve interface calls against the types seen: new calls
+		// against all types, old calls against new types.
+		for i, c := range invokes {
+			from := 0
+			if i < checked {
+				from = typesAt
 			}
-			for t := range ifaceTypes {
-				key := c.Method.FullName() + "|" + types.TypeString(t, nil)
-				if resolved[key] || types.IsInterface(t) || !types.Implements(t, iface) {
-					continue
-				}
-				resolved[key] = true
-				sel := sr.an.Prog.MethodSets.MethodSet(t).Lookup(c.Method.Pkg(), c.Method.Name())
-				if sel == nil {
-					continue
-				}
-				if fn := sr.an.Prog.MethodValue(sel); fn != nil && !seen[fn] {
-					stack = append(stack, fn)
-				}
+			for _, t := range ifaceTs[from:] {
+				visit(sr.method(t, c))
 			}
 		}
+		checked, typesAt = len(invokes), len(ifaceTs)
 		if len(stack) == 0 {
 			break
 		}
