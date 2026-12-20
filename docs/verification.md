@@ -165,19 +165,19 @@ Without a display, the GUI programs stop when they open their window; their beha
 | guigui `example/calc` | 20,727,560 → 17,845,552 (-13.9%) | same |
 | guigui `example/gallery` | 44,314,456 → 40,409,752 (-8.8%) | same |
 | guigui `example/todo` | 40,873,152 → 37,944,512 (-7.2%) | same |
-| a container build tool | 57,718,656 → 48,366,160 (-16.2%) | same |
-| its helper command | 2,946,569 → 2,774,869 (-5.8%) | same |
-| an AI assistant, 8 commands (servers, CLI) | 19.0–64.5 MB, -1.5% to -9.4% | same (all 8) |
-| a document tool, 2 commands | 53,552,258 → 48,967,507 (-8.6%); 62,842,121 → 61,827,284 (-1.6%) | same |
+| [bacon](https://github.com/shibukawa/bacon) `cmd/bacon` | 57,718,656 → 48,366,160 (-16.2%) | same |
+| bacon `cmd/bacon-alias` | 2,946,569 → 2,774,869 (-5.8%) | same |
+| [bonsaiai](https://github.com/shibukawa/bonsaiai), 8 commands (servers, CLI) | 19.0–64.5 MB, -1.5% to -9.4% | same (all 8) |
+| [bdf](https://github.com/shibukawa/bdf) `cmd/bdf`, `cmd/docflow` | 53,552,258 → 48,967,507 (-8.6%); 62,842,121 → 61,827,284 (-1.6%) | same |
 
 Found and fixed with these:
 
-* **Scalability of the reflection type flow.** On the 62 MB document tool the analysis ran out of memory
+* **Scalability of the reflection type flow.** On bdf's `cmd/docflow` (62 MB) the analysis ran out of memory
   (22 GB). Edges are now deduplicated and, when a newly reached method adds edges, only the new edges get
   the types their sources already hold. For programs this large it can still exceed its budget (30 million
   facts, `GOTREESHAKE_REFLFLOW_BUDGET`); the allowlist is then not applied, with the reason, and the build
   continues (167 s, 8 GB at peak).
-* **Toolchains downloaded by the go command.** With `toolchain go1.27.4` in go.mod, GOROOT lies inside the
+* **Toolchains downloaded by the go command.** With `toolchain go1.27.4` in go.mod (bacon), GOROOT lies inside the
   module cache, where the go command refuses overlays, so the patched linker could not be built.
   go-treeshake now points GOMODCACHE at a symlink to the same cache and runs that toolchain directly
   (`GOTOOLCHAIN=local`), so GOROOT keeps a path that may be overlaid; names are mapped back as for
@@ -196,10 +196,10 @@ options, warm build cache:
 | testdata/rpcdemo | 8.5 MB | 17.6 s | 11.5 s |
 | an Ebitengine game | 15 MB | 75.5 s | 13.6 s |
 | guigui `example/calc` | 20 MB | 77.7 s | 14.3 s |
-| an AI assistant command | 24 MB | 45.4 s | 21.2 s |
-| a document tool | 52 MB | 106.4 s | 25.8 s |
-| the same tool's largest command | 62 MB | 167 s | 40.2 s |
-| a container build tool | 56 MB | 215.0 s | 46.2 s |
+| bonsaiai `cmd/bonsaiai-chat` | 24 MB | 45.4 s | 21.2 s |
+| bdf `cmd/bdf` | 52 MB | 106.4 s | 25.8 s |
+| bdf `cmd/docflow` | 62 MB | 167 s | 40.2 s |
+| bacon `cmd/bacon` | 56 MB | 215.0 s | 46.2 s |
 
 Two changes made the difference, with identical results (the same initializers removed, the same sizes):
 
