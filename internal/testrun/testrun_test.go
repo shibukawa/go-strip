@@ -19,7 +19,7 @@ func TestApptests(t *testing.T) {
 	if b, err := exec.Command("go", "build", "-o", tool, "../../cmd/go-strip").CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, b)
 	}
-	cmd := exec.Command(tool, "test", "-reflect", "-work", filepath.Join(dir, "work"), "./...")
+	cmd := exec.Command(tool, "test", "-work", filepath.Join(dir, "work"), "./...")
 	cmd.Dir = "../../testdata/apptests"
 	out, err := cmd.CombinedOutput()
 	if err != nil {

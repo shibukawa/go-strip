@@ -7,17 +7,14 @@ ELF / PE / Mach-O / wasm（js, wasip1）のすべてに対応します。
 ```
 go install github.com/shibukawa/go-strip/cmd/go-strip@latest
 
-go-strip build   -o app ./cmd/app          # 解析 → 書き換え → 再ビルド（サイズ削減）
-go-strip build   -fmt -o app ./cmd/app     # + fmt 呼び出しの特殊化
-go-strip build   -template -o app ./cmd/app  # + text/template の MethodByName 特殊化
-go-strip build   -reflect -o app ./cmd/app   # + リフレクションによる全メソッド保持を型の許可リストで制限
-go-strip build   -runtime -o app ./cmd/app   # + 有効化できない runtime の機能（トレーサ、CPU プロファイラ）を削除
-go-strip build   -runtime -o app -- -ldflags "-s -w" ./cmd/app   # go build のフラグは -- の後に
+go-strip build   -o app ./cmd/app          # 解析 → 書き換え → 再ビルド（特殊化はすべて既定で有効）
+go-strip build   -no-reflect -o app ./cmd/app   # 個別にオプトアウト: -no-fmt / -no-template / -no-reflect / -no-runtime
+go-strip build   -fips-inits -o app ./cmd/app   # FIPS 140 モジュールの初期化子も削除（オプトイン）
+go-strip build   -o app -- -ldflags "-s -w" ./cmd/app   # go build のフラグは -- の後に
 go-strip analyze -v ./cmd/app              # 判定理由を全部表示（ビルド成果物なし）
 
 go-strip plan ./cmd/app                    # 削除候補をすべて go-strip.yaml に書き出す
 go-strip build -plan go-strip.yaml -o app ./cmd/app   # プランに従う（action: keep でオプトアウト）
-GOOS=windows GOARCH=amd64 go-strip build -o app.exe ./cmd/app   # クロスビルドもそのまま
 
 go-strip inspect app                       # バイナリ単体の解析（ELF/PE/Mach-O/wasm）
 go-strip diff    app.orig app              # パッケージ別サイズ差分
@@ -27,16 +24,31 @@ go-strip reflect-trace ./cmd/app -- args   # リフレクションで実際に�
 go-strip test -main ./cmd/app -plan go-strip.yaml ./...  # テスト・計測・起動時比較で判断を検証
 ```
 
+初期化子の削除に加えて、次の変換が**既定で有効**です。不要なら `-no-<名前>`（`--no-fmt` でも可）か、プランファイルで止めます。
+優先順位は「コマンドラインで明示したフラグ > プランファイル > 既定値」です。
+
+| 変換 | 既定 | 適用条件 |
+|---|---|---|
+| `fmt`（fmt 呼び出しの特殊化） | 有効 | 既定では fmt が丸ごと消える見込みのときだけ（メインモジュールの fmt 参照をすべて書き換えられ、ほかに fmt を import するパッケージがない）。`-fmt` を明示すると常に適用 |
+| `template`（text/template の特殊化） | 有効 | プログラムのテンプレートがすべてビルド時に分かるときだけ |
+| `reflect`（リフレクションの許可リスト） | 有効 | 非定数の `Method`/`MethodByName` が到達可能なときだけ。最終リンクにパッチ版リンカを使う |
+| `runtime`（runtime の削減） | 有効 | 有効化関数がバイナリに無いと証明できた機能だけ |
+| `fips-inits` | **無効**（オプトイン） | `GODEBUG=fips140=on` での自己テストが走らなくなるため |
+
 Go 1.27 で開発・検証しています。パッチを当てたリンカはインストール済みの GOROOT のソースからビルドするので、
 アンカー文字列が一致すれば他のバージョンでも動くはずです。
 
 ## 結果
 
-`scripts/verify.sh`（linux/amd64、元バイナリと出力を比較、23 パターンすべて同一）:
+`scripts/verify.sh`（linux/amd64、元バイナリと出力を比較、27 パターンすべて同一）。各行は、明記した変換だけを有効にした結果で、「既定」はオプションなしの結果です:
 
 | プログラム | 元 | go-strip | 差 | 出力 |
 |---|---:|---:|---:|---|
-| hello (`fmt.Println`) | 2,342,612 | 2,302,698 | -1.70% | 同一 |
+| hello（既定） | 2,342,612 | 1,856,046 | **-20.77%** | 同一 |
+| cli（既定。fmt は自動で見送り） | 4,914,685 | 3,642,584 | **-25.88%** | 同一 |
+| rpcdemo（既定） | 8,910,053 | 4,591,843 | **-48.46%** | 同一 |
+| tmpl（既定） | 6,395,639 | 5,184,963 | **-18.93%** | 同一 |
+| hello（初期化子の削除のみ） | 2,342,612 | 2,302,698 | -1.70% | 同一 |
 | hello `-fmt` | 2,342,612 | 2,021,504 | **-13.71%** | 同一 |
 | cli (flag, regexp, text/template, time, unicode) | 4,914,685 | 4,642,079 | **-5.55%** | 同一 |
 | httpjson (net/http サーバ＋クライアント, JSON) | 10,554,173 | 10,403,480 | -1.43% | 同一 |
@@ -297,7 +309,7 @@ revert image/gif: var errTooMuch: image/gif.errTooMuch still referenced by image
   （`go-strip diff` で、fmt を使わない同等のプログラムと比べた値）。
 
 fmt の printer は全 verb を 1 つの関数群で処理するので、リンカは `%U` の経路だけを捨てることができません。
-そこで `-fmt` オプションは、メインモジュールの呼び出しのうち次の条件を満たすものを、
+そこで fmt の特殊化は、メインモジュールの呼び出しのうち次の条件を満たすものを、
 `strconv.Append*` を直接使うコードに書き換えます（`internal/fmtspec`）。
 
 * 書式が定数で、verb が `%v %s %d %t %q %%` だけ（フラグ・幅・精度なし）
@@ -307,8 +319,8 @@ fmt の printer は全 verb を 1 つの関数群で処理するので、リン�
 対象は `Println`/`Print`/`Printf`/`Sprint*`/`Fprint*`/`Errorf` です。区切りの空白や `float32` の表示も fmt と同じ規則で再現していて、
 NaN/±Inf/-0/最大値・最小値を含む `testdata/fmtcases` で 1 バイトも違わないことを確認しています。
 プログラム全体で fmt が不要になれば（hello なら）、fmt・reflect・Unicode 表がまとめて消えて **-13.6%** になります。
-一方で、標準ライブラリ自体が fmt を使っている場合（net/http など）は効果が小さく、cli ではかえって数 KB 増えました（-5.51% → -5.40%）。
-そのため既定では無効にしています。
+一方で、標準ライブラリ自体が fmt を使っている場合（net/http など）は効果が小さく、cli ではかえって数 KB 増えました（-5.55% → -5.50%）。
+そのため既定では、fmt が丸ごと消える見込みのときだけ適用します（cli では自動で見送り、理由を表示します）。`-fmt` で常に適用できます。
 
 **Unicode DB を外部ファイルにしてプログラム間で共有する案**について: Go の表は `*RangeTable`（スライスを含むポインタ構造）として
 静的に初期化されているので、そのまま共有ライブラリには出せません。現実的な道筋は、
