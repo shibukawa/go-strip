@@ -3,6 +3,8 @@ package p
 import (
 	"errors"
 	"flag"
+	"fmt"
+	"iter"
 	"os"
 	"strings"
 	"sync"
@@ -180,3 +182,65 @@ func shallowTwiceCaller()              { n := &node{next: gNode}; setVTwice(n) }
 func setVTwice(n *node)                { setV(n); setV(n) }
 func deepTwiceCaller()                 { setVOf(&node{next: gNode}) }
 func setVOf(n *node)                   { setV(n.next) }
+
+// A state machine (text/template/parse's lexer): the states are the
+// functions reachable through the values the states return.
+type lx struct{ n int }
+
+type stateFn func(*lx) stateFn
+
+func stA(l *lx) stateFn {
+	l.n++
+	if l.n > 3 {
+		return nil
+	}
+	return stB
+}
+func stB(l *lx) stateFn     { return l.next() }
+func (l *lx) next() stateFn { return stA }
+func stD(l *lx) stateFn     { return stE }
+func stE(l *lx) stateFn     { registry["state"] = 1; return nil }
+
+func runStates() int {
+	l := &lx{}
+	state := stA
+	for state != nil {
+		state = state(l)
+	}
+	return l.n
+}
+
+func runStatesWrite() {
+	l := &lx{}
+	state := stD
+	for state != nil {
+		state = state(l)
+	}
+}
+
+// Factories returning the result of another factory (strings.SplitSeq).
+func seq1(s string, k int) iter.Seq[string] {
+	return func(yield func(string) bool) { yield(s[k:]) }
+}
+func seq2(s string) iter.Seq[string] { return seq1(s, 1) }
+func seqW1(s string) iter.Seq[string] {
+	return func(yield func(string) bool) { registry[s] = 4; yield(s) }
+}
+func seqW2(s string) iter.Seq[string] { return seqW1(s) }
+
+func useSeq2() int {
+	n := 0
+	for x := range seq2("abc") {
+		n += len(x)
+	}
+	return n
+}
+
+func useSeqW2() {
+	for range seqW2("abc") {
+	}
+}
+
+func scanInt() int { var n int; fmt.Sscan("12", &n); return n }
+
+func forwardArgs(args ...any) string { return fmt.Sprintf("%v %v", args...) }

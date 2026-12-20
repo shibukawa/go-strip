@@ -194,6 +194,14 @@ type Analyzer struct {
 	MayRun      func(*ssa.Function) bool
 	fieldFuncs  map[*types.Var][]ssa.Value
 	fieldsBuilt bool
+	// retFuncs caches returnedFuncs.
+	retFuncs map[*ssa.Function]*retFuncsResult
+}
+
+type retFuncsResult struct {
+	fns  []*ssa.Function
+	ok   bool
+	done bool // false while being computed (recursion: not resolved)
 }
 
 // NewAnalyzer creates an analyzer for prog.
@@ -795,10 +803,163 @@ func (fa *funcAnalysis) call(c *ssa.CallCommon, result ssa.Value) {
 		if fa.callFactoryResult(v, c, args, result) {
 			return
 		}
+		if fa.callFuncSet(v, c, args, result) {
+			return
+		}
+		fa.unknown("dynamic call of %s", c.Value)
+	case *ssa.Phi:
+		if fa.callFuncSet(v, c, args, result) {
+			return
+		}
 		fa.unknown("dynamic call of %s", c.Value)
 	default:
 		fa.unknown("dynamic call of %s", c.Value)
 	}
+}
+
+// callFuncSet resolves a call of a function value that is one of a known
+// set of functions (see funcSet).
+func (fa *funcAnalysis) callFuncSet(v ssa.Value, c *ssa.CallCommon, args []locset, result ssa.Value) bool {
+	fns, ok := fa.a.funcSet(v)
+	if !ok {
+		return false
+	}
+	for _, fn := range fns {
+		fa.applyCallee(fn, nil, c, args, result)
+	}
+	return true
+}
+
+// funcSet returns the functions a function value can be, when it is built
+// only from function constants, nil, phis, and calls returning such values:
+// the state machine of text/template/parse,
+//
+//	state := lexText
+//	for state != nil { state = state(l) }
+//
+// where every state function returns the next state (a function constant,
+// nil, or the result of a helper returning nil). The results of dynamic
+// calls are over-approximated by everything the candidates can return, until
+// nothing changes. It returns false if any part of the value is something
+// else (a closure, a load, a parameter...).
+func (a *Analyzer) funcSet(v ssa.Value) ([]*ssa.Function, bool) {
+	set := map[*ssa.Function]bool{}
+	visited := map[ssa.Value]bool{}
+	dynamic := false
+	var walk func(v ssa.Value) bool
+	walk = func(v ssa.Value) bool {
+		switch v := v.(type) {
+		case *ssa.Function:
+			set[v] = true
+			return true
+		case *ssa.Const:
+			return v.IsNil()
+		case *ssa.ChangeType:
+			return walk(v.X)
+		case *ssa.Phi:
+			if visited[v] {
+				return true
+			}
+			visited[v] = true
+			for _, e := range v.Edges {
+				if !walk(e) {
+					return false
+				}
+			}
+			return true
+		case *ssa.Call:
+			if visited[v] {
+				return true
+			}
+			visited[v] = true
+			if v.Call.IsInvoke() {
+				return false
+			}
+			if _, ok := v.Type().Underlying().(*types.Signature); !ok {
+				return false
+			}
+			if callee, ok := v.Call.Value.(*ssa.Function); ok {
+				fns, ok := a.returnedFuncs(callee)
+				for _, f := range fns {
+					set[f] = true
+				}
+				return ok
+			}
+			// A call of the function value itself: its results are
+			// added below.
+			dynamic = true
+			return walk(v.Call.Value)
+		}
+		return false
+	}
+	if !walk(v) {
+		return nil, false
+	}
+	for changed := dynamic; changed; {
+		changed = false
+		for f := range set {
+			fns, ok := a.returnedFuncs(f)
+			if !ok {
+				return nil, false
+			}
+			for _, g := range fns {
+				if !set[g] {
+					set[g] = true
+					changed = true
+				}
+			}
+		}
+	}
+	out := make([]*ssa.Function, 0, len(set))
+	for f := range set {
+		out = append(out, f)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out, true
+}
+
+// returnedFuncs returns the functions fn can return (see funcSet); fn must
+// return a single function value.
+func (a *Analyzer) returnedFuncs(fn *ssa.Function) ([]*ssa.Function, bool) {
+	if a.retFuncs == nil {
+		a.retFuncs = map[*ssa.Function]*retFuncsResult{}
+	}
+	if r, ok := a.retFuncs[fn]; ok {
+		return r.fns, r.ok && r.done
+	}
+	r := &retFuncsResult{}
+	a.retFuncs[fn] = r
+	if fn.Blocks == nil || fn.Signature.Results().Len() != 1 {
+		r.done = true
+		return nil, false
+	}
+	set := map[*ssa.Function]bool{}
+	r.ok = true
+	for _, b := range fn.Blocks {
+		if len(b.Instrs) == 0 {
+			continue
+		}
+		ret, isRet := b.Instrs[len(b.Instrs)-1].(*ssa.Return)
+		if !isRet {
+			continue
+		}
+		fns, ok := a.funcSet(ret.Results[0])
+		if !ok {
+			r.ok = false
+			break
+		}
+		for _, f := range fns {
+			set[f] = true
+		}
+	}
+	if r.ok {
+		for f := range set {
+			r.fns = append(r.fns, f)
+		}
+		sort.Slice(r.fns, func(i, j int) bool { return r.fns[i].String() < r.fns[j].String() })
+	}
+	r.done = true
+	return r.fns, r.ok
 }
 
 // callField resolves a call of a function stored in an unexported struct
@@ -1478,11 +1639,39 @@ func (fa *funcAnalysis) callFactoryResult(fc *ssa.Call, c *ssa.CallCommon, args 
 	return true
 }
 
+// maxFactoryDepth bounds how many factories returning the result of another
+// factory (strings.SplitSeq -> splitSeq -> func literal) are followed.
+const maxFactoryDepth = 4
+
 // factoryClosures returns the closures a call of a factory function can
 // return, rebound to the arguments of that call.
 func factoryClosures(fc *ssa.Call) ([]*ssa.MakeClosure, bool) {
+	return factoryClosuresDepth(fc, 0)
+}
+
+func factoryClosuresDepth(fc *ssa.Call, depth int) ([]*ssa.MakeClosure, bool) {
 	f := fc.Call.StaticCallee()
 	if f == nil || f.Blocks == nil || fc.Call.IsInvoke() {
+		return nil, false
+	}
+	// rebind maps a value of f (a parameter, or a constant) to the
+	// corresponding value at the call fc.
+	rebind := func(v ssa.Value) (ssa.Value, bool) {
+		if c, ok := v.(*ssa.Const); ok {
+			return c, true
+		}
+		p, ok := v.(*ssa.Parameter)
+		if !ok {
+			p, ok = boxedParam(v)
+		}
+		if !ok {
+			return nil, false // captures the factory's own state
+		}
+		for i, q := range f.Params {
+			if q == p && i < len(fc.Call.Args) {
+				return fc.Call.Args[i], true
+			}
+		}
 		return nil, false
 	}
 	var out []*ssa.MakeClosure
@@ -1501,31 +1690,34 @@ func factoryClosures(fc *ssa.Call) ([]*ssa.MakeClosure, bool) {
 		if ct, ok := rv.(*ssa.ChangeType); ok {
 			rv = ct.X // func literal converted to iter.Seq and the like
 		}
-		mc, ok := rv.(*ssa.MakeClosure)
-		if !ok {
-			return nil, false
-		}
-		bound := &ssa.MakeClosure{Fn: mc.Fn}
-		for _, b := range mc.Bindings {
-			p, ok := b.(*ssa.Parameter)
-			if !ok {
-				p, ok = boxedParam(b)
-			}
-			if !ok {
-				return nil, false // captures the factory's own state
-			}
-			idx := -1
-			for i, q := range f.Params {
-				if q == p {
-					idx = i
-				}
-			}
-			if idx < 0 || idx >= len(fc.Call.Args) {
+		var mcs []*ssa.MakeClosure
+		switch rv := rv.(type) {
+		case *ssa.MakeClosure:
+			mcs = []*ssa.MakeClosure{rv}
+		case *ssa.Call:
+			// The result of another factory, called with values of f.
+			if depth >= maxFactoryDepth {
 				return nil, false
 			}
-			bound.Bindings = append(bound.Bindings, fc.Call.Args[idx])
+			inner, ok := factoryClosuresDepth(rv, depth+1)
+			if !ok {
+				return nil, false
+			}
+			mcs = inner
+		default:
+			return nil, false
 		}
-		out = append(out, bound)
+		for _, mc := range mcs {
+			bound := &ssa.MakeClosure{Fn: mc.Fn}
+			for _, b := range mc.Bindings {
+				v, ok := rebind(b)
+				if !ok {
+					return nil, false
+				}
+				bound.Bindings = append(bound.Bindings, v)
+			}
+			out = append(out, bound)
+		}
 	}
 	return out, len(out) > 0
 }
