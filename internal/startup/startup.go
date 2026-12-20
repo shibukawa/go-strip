@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -75,6 +76,9 @@ type Result struct {
 
 // StraceAvailable reports whether system calls can be traced.
 func StraceAvailable() bool {
+	if runtime.GOOS != "linux" {
+		return false // e.g. Git for Windows ships an unrelated strace
+	}
 	_, err := exec.LookPath("strace")
 	return err == nil
 }
