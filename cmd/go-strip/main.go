@@ -70,7 +70,8 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   go-strip build   [-o out] [-work dir] [-rounds n] [-v] [-json report.json] [-exclude p1,p2]
-                   [-no-fmt] [-no-template] [-no-reflect] [-no-runtime] [-fips-inits] [-- go build flags] [packages]
+                   [-no-fmt] [-no-template] [-no-reflect] [-no-runtime] [-fips-inits] [go build flags] [packages]
+                   a drop-in replacement for go build: other flags (-ldflags, -tags, -trimpath, ...) go to go build
                    fmt/template/reflect/runtime are on by default (fmt only when it drops fmt; -fmt forces it)
   go-strip analyze [same flags]            report only, no output binary
   go-strip plan    [-plan go-strip.yaml] [same flags]   write/update the plan file (no output binary)
@@ -101,7 +102,11 @@ func runBuild(mode string, args []string) error {
 	reflectAllow := fs.String("reflect-allow", "", "file of receiver types (one per line) whose exported methods reflection may call; restricts the linker's keep-all-methods fallback")
 	planFile := fs.String("plan", "", "plan file (YAML) listing removable initializers; entries with action: keep are not removed")
 	exclude := fs.String("exclude", "", "comma separated package paths (prefix with / suffix) never to modify")
-	fs.Parse(args)
+	ours, goArgs, err := splitArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	fs.Parse(ours)
 	if mode == "plan" && *planFile == "" {
 		*planFile = "go-strip.yaml"
 	}
@@ -118,14 +123,13 @@ func runBuild(mode string, args []string) error {
 		}
 	}
 	spec := sf.resolve(set, pl)
-	rest := fs.Args()
 	var buildArgs, pkgs []string
-	for i := 0; i < len(rest); i++ {
-		a := rest[i]
+	for i := 0; i < len(goArgs); i++ {
+		a := goArgs[i]
 		if strings.HasPrefix(a, "-") {
 			buildArgs = append(buildArgs, a)
-			if (a == "-tags" || a == "-ldflags" || a == "-gcflags") && i+1 < len(rest) {
-				buildArgs = append(buildArgs, rest[i+1])
+			if takesValue(a) && i+1 < len(goArgs) {
+				buildArgs = append(buildArgs, goArgs[i+1])
 				i++
 			}
 			continue
@@ -614,4 +618,64 @@ func (f *specFlags) record(set map[string]bool, pl *plan.Plan) {
 	val("template", f.template, f.noTemplate, &pl.Template)
 	val("reflect", f.reflect, f.noReflect, &pl.Reflect)
 	val("runtime", f.runtime, f.noRuntime, &pl.Runtime)
+}
+
+// goValueFlags are go build flags that take a separate value.
+var goValueFlags = map[string]bool{
+	"ldflags": true, "gcflags": true, "asmflags": true, "gccgoflags": true, "tags": true,
+	"mod": true, "modfile": true, "p": true, "pkgdir": true, "installsuffix": true,
+	"buildmode": true, "compiler": true, "pgo": true, "covermode": true, "coverpkg": true,
+	"buildvcs": false, "C": true, "o": true,
+}
+
+func flagName(a string) (name string, hasValue bool) {
+	name = strings.TrimLeft(a, "-")
+	if i := strings.IndexByte(name, '='); i >= 0 {
+		return name[:i], true
+	}
+	return name, false
+}
+
+func takesValue(a string) bool {
+	name, has := flagName(a)
+	return !has && goValueFlags[name]
+}
+
+// splitArgs separates go-strip's own flags from go build flags and
+// packages, so that go-strip build accepts a go build command line as is:
+//
+//	go-strip build -o app -ldflags "-s -w" -tags prod ./cmd/app
+//
+// Everything after "--" goes to go build unchanged.
+func splitArgs(fs *flag.FlagSet, args []string) (ours, goArgs []string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			goArgs = append(goArgs, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			goArgs = append(goArgs, a)
+			continue
+		}
+		name, hasValue := flagName(a)
+		switch name {
+		case "toolexec", "overlay":
+			return nil, nil, fmt.Errorf("-%s is used by go-strip itself and cannot be passed to go build", name)
+		}
+		if f := fs.Lookup(name); f != nil {
+			ours = append(ours, a)
+			if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); (!ok || !bf.IsBoolFlag()) && !hasValue && i+1 < len(args) {
+				ours = append(ours, args[i+1])
+				i++
+			}
+			continue
+		}
+		goArgs = append(goArgs, a)
+		if !hasValue && goValueFlags[name] && i+1 < len(args) {
+			goArgs = append(goArgs, args[i+1])
+			i++
+		}
+	}
+	return ours, goArgs, nil
 }
