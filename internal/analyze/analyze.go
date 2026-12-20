@@ -1215,6 +1215,11 @@ func reflectAllowlist(opt Options, g *graph.Graph, files map[string]*srcFile, re
 			}
 			return true
 		})
+		if a.Exceeded() {
+			rep.ReflectSummary = fmt.Sprintf("reflection allowlist: not applied (the type flow analysis exceeded its budget of %d facts; GOTREESHAKE_REFLFLOW_BUDGET raises it)", reflflow.DefaultBudget)
+			logf("%s", rep.ReflectSummary)
+			return "", nil
+		}
 		var next map[string]bool
 		next, ok = attributeTriggers(a, prog, roots, byName, rep)
 		if sameSet(next, allow) {
