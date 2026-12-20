@@ -73,7 +73,9 @@ func Load(path string) (*Graph, error) {
 			}
 			id, _ := strconv.Atoi(fs[1])
 			size, _ := strconv.ParseInt(fs[4], 10, 64)
-			s := &Sym{ID: id, Name: fs[2], Kind: fs[3], Size: size, Pkg: fs[5]}
+			// Names as Go spells them: the linker escapes package
+			// paths ("gopkg.in/yaml.v3" is "gopkg.in/yaml%2ev3").
+			s := &Sym{ID: id, Name: Unescape(fs[2]), Kind: fs[3], Size: size, Pkg: Unescape(fs[5])}
 			s.ReflectMethod = len(fs) > 6 && strings.Contains(fs[6], "M")
 			s.ReflectOnly = len(fs) > 6 && strings.Contains(fs[6], "R")
 			g.Syms[id] = s
@@ -304,4 +306,26 @@ func (g *Graph) ReflectMethodUsers() []*Sym {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// Unescape undoes the linker's escaping of package paths in symbol names
+// (cmd/internal/objabi.PathToPrefix: control characters, '.' in the last
+// path element, '%' and '"' become %xx). '%' is always escaped, so the
+// result is unambiguous.
+func Unescape(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				b = append(b, byte(v))
+				i += 2
+				continue
+			}
+		}
+		b = append(b, s[i])
+	}
+	return string(b)
 }

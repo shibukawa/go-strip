@@ -12,6 +12,8 @@ checked and the results for each Go version. The scripts and tests are part of t
 | cross builds | `scripts/cross.sh` | windows, darwin, js/wasm, wasip1: sizes; wasm builds are run under Node.js and their output compared |
 | standard library sweep | `test/stdsweep` | a blank import of every standard library package: size and behavior |
 | validation with tests | `go-treeshake test`, `testdata/apptests` | production removals applied to test binaries, reflection tracing, start-up system call comparison |
+| third-party modules | `scripts/verify-deps.sh`, `testdata/thirdparty` | cobra, logrus, prometheus, x/text, grpc from the module cache: size, output, module information |
+| go-treeshake on itself | `scripts/verify-self.sh` | `go-treeshake test` on its own packages; a go-treeshake built with go-treeshake writes the same plan |
 | all of the above per Go version | `scripts/verify-matrix.sh` | |
 
 ## Environment
@@ -25,10 +27,9 @@ checked and the results for each Go version. The scripts and tests are part of t
 | go-treeshake | built with the same Go version as the toolchain under test |
 
 Everything is reproduced with `scripts/verify-matrix.sh go1.27.5 go1.28rc1` (toolchains installed with
-`go install golang.org/dl/<version>@latest && <version> download`). The standard library sweep, the
-cross builds and the release-settings measurement were run with the same code just before the
-project was renamed from go-strip to go-treeshake; the regression tests and the unit tests were run
-again after the rename, with identical results.
+`go install golang.org/dl/<version>@latest && <version> download`). The CI workflow
+(`.github/workflows/verify.yml`) runs the unit tests, the regression tests, the third-party module check
+and the self check on Linux, Windows and macOS.
 
 ## Summary
 
@@ -39,7 +40,9 @@ again after the rename, with identical results.
 | standard library sweep | 179 / 179 identical behavior | 183 / 183 identical behavior |
 | wasm runs (js/wasm, wasip1) | 10 / 10 identical output | 10 / 10 identical output |
 | `go-treeshake test` on `testdata/apptests` | no regression | no regression |
-| `go-treeshake test` on go-treeshake itself | 12 packages, no regression, no system call difference | 12 packages, no regression, no system call difference |
+| third-party modules (`scripts/verify-deps.sh`) | 5 / 5 identical output and module information | 5 / 5 identical output and module information |
+| `go-treeshake test` on go-treeshake itself | 13 packages, no regression, no system call difference | 13 packages, no regression, no system call difference |
+| go-treeshake built with go-treeshake | same plan, same module information | same plan, same module information |
 
 ## Release settings (`-ldflags="-s -w"`, default options)
 
@@ -72,7 +75,7 @@ specializations.
 |---|---:|---:|---:|---:|
 | **hello, default** | 2,346,636 → 1,856,374 | -20.89% | 2,325,216 → 1,926,365 | -17.15% |
 | **cli, default** (fmt skipped automatically) | 4,919,821 → 3,646,868 | -25.87% | 4,919,369 → 3,623,212 | -26.35% |
-| **rpcdemo, default** | 8,927,805 → 4,597,558 | -48.50% | 8,923,062 → 4,664,641 | -47.72% |
+| **rpcdemo, default** | 8,927,805 → 4,596,981 | -48.51% | 8,923,062 → 4,664,224 | -47.73% |
 | **tmpl, default** | 6,411,457 → 5,197,921 | -18.93% | 6,319,467 → 4,918,911 | -22.16% |
 | hello, removal only | 2,346,636 → 2,306,994 | -1.69% | 2,325,216 → 2,281,667 | -1.87% |
 | httpjson (net/http server + client, JSON), removal only | 10,612,337 → 10,458,089 | -1.45% | 10,727,774 → 10,574,825 | -1.43% |
@@ -82,21 +85,21 @@ specializations.
 | fmtcases (75 lines of fmt edge cases), removal only | 2,394,593 → 2,352,188 | -1.77% | 2,374,301 → 2,330,493 | -1.85% |
 | tmpl (methods called from templates, html/template, embed, ParseFS, Delims), removal only | 6,411,457 → 6,237,170 | -2.72% | 6,319,467 → 6,142,738 | -2.80% |
 | tmpldyn (template known only at run time), removal only | 4,350,550 → 4,078,240 | -6.26% | 4,324,795 → 4,088,097 | -5.47% |
-| rpcdemo (net/rpc server and client), removal only | 8,927,805 → 5,835,292 | -34.64% | 8,923,062 → 5,857,182 | -34.36% |
-| rpcmiss (service registered through `reflect.Value.Set`), removal only | 8,917,065 → 5,813,293 | -34.81% | 8,916,434 → 5,835,303 | -34.56% |
+| rpcdemo (net/rpc server and client), removal only | 8,927,805 → 5,834,787 | -34.64% | 8,923,062 → 5,857,349 | -34.36% |
+| rpcmiss (service registered through `reflect.Value.Set`), removal only | 8,917,065 → 5,812,596 | -34.81% | 8,916,434 → 5,834,846 | -34.56% |
 | hello, fmt | 2,346,636 → 2,021,728 | -13.85% | 2,325,216 → 2,093,534 | -9.96% |
 | cli, fmt (forced) | 4,919,821 → 4,649,255 | -5.50% | 4,919,369 → 4,691,263 | -4.64% |
 | fmtcases, fmt | 2,394,593 → 2,341,169 | -2.23% | 2,374,301 → 2,319,714 | -2.30% |
 | cli, template | 4,919,821 → 3,802,929 | -22.70% | 4,919,369 → 3,776,585 | -23.23% |
 | tmpl, template | 6,411,457 → 5,352,494 | -16.52% | 6,319,467 → 5,070,708 | -19.76% |
 | tmpldyn, template (refused, with the reason) | 4,350,550 → 4,078,240 | -6.26% | 4,324,795 → 4,088,097 | -5.47% |
-| rpcdemo, reflect | 8,927,805 → 4,753,246 | -46.76% | 8,923,062 → 4,817,625 | -46.01% |
-| rpcmiss, reflect (conservative allowlist) | 8,917,065 → 5,140,098 | -42.36% | 8,916,434 → 5,227,282 | -41.37% |
+| rpcdemo, reflect | 8,927,805 → 4,752,853 | -46.76% | 8,923,062 → 4,817,208 | -46.01% |
+| rpcmiss, reflect (conservative allowlist) | 8,917,065 → 5,139,833 | -42.36% | 8,916,434 → 5,227,233 | -41.38% |
 | tmpldyn, reflect | 4,350,550 → 3,657,117 | -15.94% | 4,324,795 → 3,723,016 | -13.91% |
 | hello, runtime | 2,346,636 → 2,149,109 | -8.42% | 2,325,216 → 2,132,270 | -8.30% |
-| rpcdemo, runtime | 8,927,805 → 5,679,236 | -36.39% | 8,923,062 → 5,703,278 | -36.08% |
+| rpcdemo, runtime | 8,927,805 → 5,674,795 | -36.44% | 8,923,062 → 5,703,365 | -36.08% |
 | cli, all (fmt forced) | 4,919,821 → 3,648,484 | -25.84% | 4,919,369 → 3,629,220 | -26.23% |
-| rpcdemo, all (fmt forced) | 8,927,805 → 4,598,190 | -48.50% | 8,923,062 → 4,665,449 | -47.71% |
+| rpcdemo, all (fmt forced) | 8,927,805 → 4,597,677 | -48.50% | 8,923,062 → 4,664,984 | -47.72% |
 
 ## Cross builds
 
@@ -145,10 +148,10 @@ through go-treeshake with the same options, so that only the cost of the import 
 
 | Go | options | measured | identical behavior | empty program (original → go-treeshake) | total overhead | suppressed | suppressed without go/types family |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Go 1.27.5 | default | 179 | 179 | 1,896,039 → 1,735,261 | 99.8 MB → 32.5 MB | **67.4%** | 68.8% |
-| Go 1.27.5 | `-fips-inits` | 179 | 179 | 1,896,039 → 1,735,261 | 99.8 MB → 23.7 MB | **76.3%** | 77.9% |
-| Go 1.28rc1 | default | 183 | 183 | 1,958,327 → 1,795,534 | 98.0 MB → 38.8 MB | **60.3%** | 66.3% |
-| Go 1.28rc1 | `-fips-inits` | 183 | 183 | 1,958,327 → 1,795,526 | 98.0 MB → 29.8 MB | **69.6%** | 76.7% |
+| Go 1.27.5 | default | 179 | 179 | 1,896,039 → 1,735,261 | 99.8 MB → 31.6 MB | **68.3%** | 69.7% |
+| Go 1.27.5 | `-fips-inits` | 179 | 179 | 1,896,039 → 1,735,261 | 99.8 MB → 22.7 MB | **77.3%** | 78.9% |
+| Go 1.28rc1 | default | 183 | 183 | 1,958,327 → 1,795,534 | 98.0 MB → 38.0 MB | **61.2%** | 67.3% |
+| Go 1.28rc1 | `-fips-inits` | 183 | 183 | 1,958,327 → 1,795,526 | 98.0 MB → 28.9 MB | **70.5%** | 77.6% |
 
 `time/tzdata` is not measured: a blank import of it alone fails to link (a Go limitation). Go 1.28rc1
 adds four packages (`go/analysis`, `go/types/exportdata`, `simd`, `simd/archsimd`).
@@ -156,7 +159,7 @@ adds four packages (`go/analysis`, `go/types/exportdata`, `simd`, `simd/archsimd
 The overall rate is lower on Go 1.28rc1 mainly because go/types grew a lot (its overhead went from
 1.16 MB to 2.40 MB) and go-treeshake keeps most of it: the `func init` that builds `Universe` is kept,
 a known limitation. Without the go/types family (`go/types*`, `go/importer`, `go/analysis`) the two
-versions are close (68.8% / 66.3%, and 77.9% / 76.7% with `-fips-inits`); the remaining difference is
+versions are close (69.7% / 67.3%, and 78.9% / 77.6% with `-fips-inits`); the remaining difference is
 the larger runtime.
 
 Selected packages (original → go-treeshake, share of the overhead removed):
@@ -164,14 +167,14 @@ Selected packages (original → go-treeshake, share of the overhead removed):
 | package | Go 1.27.5 default | Go 1.27.5 `-fips-inits` | Go 1.28rc1 default | Go 1.28rc1 `-fips-inits` |
 |---|---:|---:|---:|---:|
 | net/http | 5.38 → 2.74 MB (71%) | 5.38 → 2.16 MB (88%) | 5.36 → 2.85 MB (69%) | 5.36 → 2.29 MB (85%) |
-| expvar | 7.00 → 2.74 MB (80%) | 7.00 → 2.16 MB (92%) | 6.64 → 2.85 MB (78%) | 6.64 → 2.29 MB (89%) |
+| expvar | 7.00 → 2.73 MB (80%) | 7.00 → 2.15 MB (92%) | 6.64 → 2.85 MB (78%) | 6.64 → 2.29 MB (89%) |
 | net/http/pprof | 6.97 → 2.73 MB (80%) | 6.97 → 2.15 MB (92%) | 6.97 → 2.85 MB (79%) | 6.97 → 2.29 MB (90%) |
 | net/rpc | 6.56 → 3.56 MB (61%) | 6.56 → 2.98 MB (73%) | 6.50 → 3.61 MB (60%) | 6.50 → 3.05 MB (72%) |
-| crypto/tls | 4.12 → 2.73 MB (55%) | 4.12 → 2.30 MB (75%) | 3.93 → 2.84 MB (47%) | 3.93 → 2.29 MB (75%) |
+| crypto/tls | 4.12 → 2.73 MB (55%) | 4.12 → 2.30 MB (74%) | 3.93 → 2.84 MB (47%) | 3.93 → 2.29 MB (75%) |
 | crypto/x509 | 3.74 → 2.62 MB (52%) | 3.74 → 2.25 MB (72%) | 3.59 → 2.78 MB (40%) | 3.59 → 2.22 MB (74%) |
 | html/template | 3.44 → 1.76 MB (98%) | 3.44 → 1.76 MB (98%) | 3.39 → 1.83 MB (98%) | 3.39 → 1.83 MB (98%) |
-| go/types | 3.05 → 2.73 MB (14%) | 3.05 → 2.73 MB (15%) | 4.36 → 4.07 MB (5%) | 4.36 → 4.07 MB (5%) |
-| go/importer | 3.74 → 3.05 MB (28%) | 3.74 → 3.04 MB (29%) | 4.90 → 4.28 MB (16%) | 4.90 → 4.27 MB (16%) |
+| go/types | 3.05 → 2.73 MB (14%) | 3.05 → 2.73 MB (14%) | 4.36 → 4.07 MB (5%) | 4.36 → 4.07 MB (5%) |
+| go/importer | 3.74 → 3.05 MB (29%) | 3.74 → 3.04 MB (29%) | 4.90 → 4.28 MB (16%) | 4.90 → 4.27 MB (16%) |
 
 Problems found and fixed while building the sweep (on Go 1.27.1):
 
@@ -193,6 +196,51 @@ Problems found and fixed while building the sweep (on Go 1.27.1):
   `ServeMux.register` became analyzable; expvar went from 6.98 MB to 2.88 MB).
 * **Never worse.** For packages with almost nothing to remove, section alignment sometimes made the
   result a few dozen bytes larger. go-treeshake now writes the original build in that case.
+
+## Third-party modules
+
+`scripts/verify-deps.sh`: programs of `testdata/thirdparty` using modules from the module cache, built with
+`go build`, with `go-treeshake build -no-deps` (module cache untouched, as before) and with the default
+(modules rewritten from copies, see [design](design.md#third-party-modules)). Output, `go version -m`
+and the absence of the copies' paths in the binary are checked.
+
+| program | Go | `go build` | `-no-deps` | default (with modules) | output and `go version -m` |
+|---|---|---:|---:|---:|---|
+| `import _ "google.golang.org/grpc"` | 1.27.5 | 16,128,906 | 10,816,501 (-32.9%) | 9,880,575 (-38.7%) | same |
+| `import _ "google.golang.org/grpc"` | 1.28rc1 | 16,107,644 | 10,875,781 (-32.5%) | 9,963,365 (-38.1%) | same |
+| prom (`prometheus/client_golang` counter) | 1.27.5 | 10,270,631 | 6,895,864 (-32.9%) | 6,862,260 (-33.2%) | same |
+| prom (`prometheus/client_golang` counter) | 1.28rc1 | 10,056,862 | 6,966,018 (-30.7%) | 6,926,810 (-31.1%) | same |
+| cobra (`spf13/cobra` command with a flag) | 1.27.5 | 3,788,235 | 3,221,906 (-14.9%) | 3,222,486 (-14.9%) | same |
+| cobra (`spf13/cobra` command with a flag) | 1.28rc1 | 3,764,976 | 3,241,140 (-13.9%) | 3,241,456 (-13.9%) | same |
+| logrus (`sirupsen/logrus` logger) | 1.27.5 | 2,989,134 | 2,554,339 (-14.6%) | 2,550,115 (-14.7%) | same |
+| logrus (`sirupsen/logrus` logger) | 1.28rc1 | 2,966,112 | 2,537,009 (-14.5%) | 2,537,817 (-14.4%) | same |
+| xtext (`x/text` language tags and cases) | 1.27.5 | 2,806,895 | 2,606,560 (-7.1%) | 2,574,268 (-8.3%) | same |
+| xtext (`x/text` language tags and cases) | 1.28rc1 | 2,785,607 | 2,590,704 (-7.0%) | 2,553,428 (-8.3%) | same |
+
+Most of what these libraries add stays because their initializers do real work the program may use
+(cobra's and logrus's are mostly live), or because the analysis cannot prove them unobservable yet: the
+prometheus default registry (`MustRegister(NewProcessCollector(...), NewGoCollector())`) reaches
+collector interfaces resolved by class hierarchy analysis, where any `Collector` implementation could be
+called. gRPC gains the most (about 0.95 MB on top of `-no-deps`).
+
+Analysis improvements made for these (general, also used by the standard library):
+
+* functional options (`New(opts ...Option)`), iterators (`for x := range seq(t)`), functions stored in
+  unexported struct fields, goroutines with channels created by the unit
+* values that cannot hold pointers carry none: `goautoneg.ParseAccept` sorted a slice holding a
+  `float64` from `strconv.ParseFloat`, and the error side of that call made the sort look like a write
+  to `strconv`'s tables
+* `statfs`, `lstat`, `uname` and the x/sys/unix variants are read-only system calls
+
+On the standard library sweep these raise the suppressed share from 67.4% to 68.3% (Go 1.27.5) and from
+60.3% to 61.2% (Go 1.28rc1); `testing/quick` and `net/http/httptest` each lose another 0.4–0.5 MB.
+
+A real bug was found on the way, by `go-treeshake test` on go-treeshake itself: the linker escapes package
+paths in symbol names (`gopkg.in/yaml.v3` is `gopkg.in/yaml%2ev3`). go-treeshake compared them with Go
+package paths, so variables of such packages looked absent from the binary, were treated as unused,
+and the post-check did not see them either. yaml.v3's `structMap` was removed although used, and writing
+a plan file panicked (`assignment to entry in nil map`) in the test binary. This already affected
+vendored modules; names are now decoded when the graph is read.
 
 ## Validation with tests and run-time observation (`go-treeshake test`)
 
@@ -224,13 +272,14 @@ Results for `testdata/apptests`:
 | | Go 1.27.5 | Go 1.28rc1 |
 |---|---|---|
 | test regressions | none | none |
-| production removals applied to the test binary / dropped because the test code needs them | 864 / 662 | 887 / 653 |
+| production removals applied to the test binary / dropped because the test code needs them | 864 / 664 | 887 / 655 |
 | reflection types missing from the allowlist (found by tracing, added to the plan) | `calc.Echo` (registered with net/rpc only by a test) | `calc.Echo` |
 | system calls differing during initialization | `fcntl F_GETFL` 3 → 2 (the unused `os.Stdin` is no longer created; read-only) | same |
 | `may panic` warnings verified | 10 | 9 |
 
-Run on go-treeshake itself (`-main ./cmd/go-treeshake ./...`): all tests of its 12 packages pass with
-both versions, with no difference in system calls during initialization.
+Run on go-treeshake itself (`-main ./cmd/go-treeshake ./...`, `scripts/verify-self.sh`): all tests of its
+13 packages pass with both versions, with no difference in system calls during initialization; its
+dependencies (x/tools, x/mod, x/arch, yaml.v3) come from the module cache and are rewritten too.
 
 One real problem was found this way (on Go 1.27.1). gob advances a counter (`nextId`) inside
 `var tReserved1 = bootstrapType(...)`. In the program gob was unused and both could go. In the test binary

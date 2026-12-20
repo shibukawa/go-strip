@@ -106,7 +106,28 @@ func gotreeshakeReflectAllowed(d *deadcodePass, m methodref) bool {
 	if gotreeshakeAllow == nil {
 		return true
 	}
-	return gotreeshakeAllow[strings.TrimPrefix(d.ldr.SymName(m.src), "type:")]
+	return gotreeshakeAllow[gotreeshakeUnescape(strings.TrimPrefix(d.ldr.SymName(m.src), "type:"))]
+}
+
+// gotreeshakeUnescape undoes the escaping of package paths in symbol names
+// (objabi.PathToPrefix: "gopkg.in/yaml.v3" is "gopkg.in/yaml%2ev3"), so that
+// names match Go import paths.
+func gotreeshakeUnescape(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				b = append(b, byte(v))
+				i += 2
+				continue
+			}
+		}
+		b = append(b, s[i])
+	}
+	return string(b)
 }
 
 // gotreeshakeReflectOnly records method implementations marked only because of

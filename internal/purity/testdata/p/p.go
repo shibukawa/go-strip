@@ -40,3 +40,94 @@ var once sync.Once
 var cached *T
 
 func lazy() { once.Do(func() { cached = newT(1) }) }
+
+// --- function values resolved at the call site ---
+
+type option func(*config)
+
+type config struct{ n int }
+
+func withN(n int) option { return func(c *config) { c.n = n } }
+
+func newConfig(opts ...option) *config {
+	c := &config{}
+	for _, o := range opts {
+		o(c)
+	}
+	return c
+}
+
+// Functional options writing only the fresh config: pure.
+func optionsPure() *config { return newConfig(withN(1)) }
+
+func setRegistry(c *config) { registry["x"] = 1 }
+
+// An option writing package state is a write.
+func optionsWrite() *config { return newConfig(setRegistry) }
+
+// A field function value: the only store is of a pure function.
+type lazyVal struct{ get func() int }
+
+func one() int { return 1 }
+
+func fieldCall() int {
+	l := &lazyVal{get: one}
+	return l.get()
+}
+
+// Iterator factory: seq(xs)(yield).
+func seq(xs []int) func(func(int) bool) {
+	return func(yield func(int) bool) {
+		for _, x := range xs {
+			if !yield(x) {
+				return
+			}
+		}
+	}
+}
+
+func iterSum() int {
+	s := 0
+	for x := range seq([]int{1, 2}) {
+		s += x
+	}
+	return s
+}
+
+// A goroutine and a local channel: effects are those of the goroutine.
+func goroutineLocal() int {
+	ch := make(chan int)
+	go func() { ch <- 1; close(ch) }()
+	s := 0
+	for v := range ch {
+		s += v
+	}
+	return s
+}
+
+var events = make(chan int, 1)
+
+// Sending on a package channel changes package state.
+func sendGlobal() { events <- 1 }
+
+// A float taken from (float64, error) carries no pointers.
+type acc struct{ q float64 }
+
+func parseQ() []acc {
+	a := []acc{{}}
+	a[0].q, _ = parseFloat("1")
+	return a
+}
+
+var errSyntax = errorString("syntax")
+
+type errorString string
+
+func (e errorString) Error() string { return string(e) }
+
+func parseFloat(s string) (float64, error) {
+	if s == "" {
+		return 0, errSyntax
+	}
+	return 1, nil
+}

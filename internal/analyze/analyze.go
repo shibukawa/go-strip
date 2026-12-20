@@ -71,6 +71,12 @@ type Options struct {
 	// reflection. ReflectExtraTypes are added to it.
 	Reflect           bool
 	ReflectExtraTypes []string
+	// Deps rewrites third-party modules of the module cache too, by
+	// building them from copies (toolchain.ModCopy).
+	Deps bool
+	// DepsPackages are more package patterns whose dependencies must be
+	// covered by the copies (packages whose tests are built).
+	DepsPackages []string
 }
 
 // Decision records why a unit was or was not removed.
@@ -142,6 +148,13 @@ func Run(opt Options) (*Report, error) {
 	}
 	if err := os.MkdirAll(opt.WorkDir, 0o755); err != nil {
 		return nil, err
+	}
+	if opt.Deps && opt.Build.ModCopy == nil {
+		mc, err := toolchain.PrepareModCopy(opt.Build, opt.DepsPackages, opt.WorkDir, opt.Log)
+		if err != nil {
+			return nil, err
+		}
+		opt.Build.ModCopy = mc
 	}
 	// Never rewritten: the runtime and its low-level dependencies, and the
 	// FIPS 140 module (crypto/internal/fips140/...), whose init functions
@@ -621,6 +634,7 @@ func loadConfig(opt Options, mode packages.LoadMode, overlay map[string][]byte) 
 			bflags = append(bflags, a)
 		}
 	}
+	bflags = append(bflags, opt.Build.ModCopy.BuildFlags()...)
 	return &packages.Config{
 		Mode:       mode,
 		Dir:        opt.Build.Dir,
@@ -729,6 +743,7 @@ func analyzeRound(opt Options, g *graph.Graph, files map[string]*srcFile, dead, 
 	// 3. Map units to SSA functions.
 	k := purity.DefaultKnowledge()
 	an := purity.NewAnalyzer(prog, k)
+	an.MayRun = mayRun(prog, g)
 	type unitInfo struct {
 		u      *unit
 		fn     *ssa.Function
@@ -845,7 +860,7 @@ func analyzeRound(opt Options, g *graph.Graph, files map[string]*srcFile, dead, 
 		for _, ui := range infos {
 			if !cand[ui] && !alreadyRemoved[unitKey(ui.u)] {
 				for r := range ui.reads {
-					if _, ok := readsKept[r]; !ok {
+					if by, ok := readsKept[r]; !ok || ui.u.String() < by {
 						readsKept[r] = ui.u.String()
 					}
 				}
@@ -853,7 +868,13 @@ func analyzeRound(opt Options, g *graph.Graph, files map[string]*srcFile, dead, 
 		}
 		changed := false
 		for ui := range cand {
+			// Sorted, so that the reason given is the same on every run.
+			ws := make([]string, 0, len(ui.writes))
 			for w := range ui.writes {
+				ws = append(ws, w)
+			}
+			sort.Strings(ws)
+			for _, w := range ws {
 				if by, ok := readsKept[w]; ok {
 					delete(cand, ui)
 					ui.reason = fmt.Sprintf("%s is read by kept initializer (%s)", w, by)
@@ -1409,4 +1430,47 @@ func firstN(xs []string, n int) []string {
 		return append(append([]string(nil), xs[:n]...), "...")
 	}
 	return xs
+}
+
+// mayRun over-approximates the functions that can run in the binary g was
+// built from: functions in the binary, generic and synthetic functions (whose
+// symbol names are not matched reliably), and everything they reference
+// (static callees, closures, function values), which covers inlined code.
+func mayRun(prog *ssa.Program, g *graph.Graph) func(*ssa.Function) bool {
+	all := ssautil.AllFunctions(prog)
+	live := map[*ssa.Function]bool{}
+	var queue []*ssa.Function
+	mark := func(fn *ssa.Function) {
+		if fn != nil && !live[fn] {
+			live[fn] = true
+			queue = append(queue, fn)
+		}
+	}
+	for fn := range all {
+		if fn.Synthetic != "" || fn.TypeParams().Len() > 0 || len(fn.TypeArgs()) > 0 || fn.Pkg == nil || g.ByName[linkerFuncName(fn)] != nil {
+			mark(fn)
+		}
+	}
+	var ops []*ssa.Value
+	for len(queue) > 0 {
+		fn := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		for _, anon := range fn.AnonFuncs {
+			mark(anon)
+		}
+		for _, b := range fn.Blocks {
+			for _, instr := range b.Instrs {
+				ops = instr.Operands(ops[:0])
+				for _, op := range ops {
+					if op == nil {
+						continue
+					}
+					if f, ok := (*op).(*ssa.Function); ok {
+						mark(f)
+					}
+				}
+			}
+		}
+	}
+	return func(fn *ssa.Function) bool { return live[fn] }
 }

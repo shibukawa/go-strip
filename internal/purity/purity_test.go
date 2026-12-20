@@ -52,6 +52,13 @@ func TestSummaries(t *testing.T) {
 	// once.Do on a package-level Once is lazy initialization: benign.
 	check("lazy", false)
 	check("writesFile", true)
+	check("optionsPure", false)
+	check("optionsWrite", false, "registry")
+	check("fieldCall", false)
+	check("iterSum", false)
+	check("goroutineLocal", false)
+	check("sendGlobal", false, "events")
+	check("parseQ", false)
 	// flag.String registers into flag.CommandLine: a live-state write.
 	f := an.Summarize(sp[0].Func("usesFlag"))
 	found := false

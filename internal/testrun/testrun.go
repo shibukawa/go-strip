@@ -100,6 +100,7 @@ func Run(opt Options) (*Report, error) {
 	a := opt.Analyze
 	a.DryRun = true
 	a.Output = ""
+	a.DepsPackages = opt.TestPatterns
 	logf("analyzing %s ...", strings.Join(a.Build.Packages, " "))
 	prod, err := analyze.Run(a)
 	if err != nil {

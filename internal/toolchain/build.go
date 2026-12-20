@@ -2,8 +2,10 @@ package toolchain
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +29,21 @@ func Toolexec(args []string) error {
 	}
 	tool := args[0]
 	base := strings.TrimSuffix(filepath.Base(tool), ".exe")
+	if os.Getenv(envModRoot) != "" && len(args) > 1 && args[1] == "-V=full" && !(base == "link" && os.Getenv(envLinker) != "") {
+		// The output of builds from module copies differs (file names,
+		// build information): keep it apart in the build cache.
+		out, err := exec.Command(tool, "-V=full").Output()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s go-treeshake-modcopy-%s\n", strings.TrimSpace(string(out)), selfHash())
+		return nil
+	}
+	rest, err := modCopyToolexec(base, args[1:])
+	if err != nil {
+		return err
+	}
+	args = append([]string{tool}, rest...)
 	if base == "link" && os.Getenv(envLinker) != "" {
 		if len(args) > 1 && args[1] == "-V=full" {
 			// The go command keys its build cache on this line.
@@ -57,6 +74,9 @@ type Config struct {
 	// methods are kept when reflection could call any method. Using it
 	// switches the final link to the patched linker.
 	ReflectAllow string
+	// ModCopy, if set, builds third-party packages from copies outside
+	// the module cache so that the overlay may rewrite them.
+	ModCopy *ModCopy
 	// Test builds the test binary of the single package in Packages
 	// (`go test -c`) instead of the program.
 	Test bool
@@ -73,18 +93,19 @@ func Build(cfg Config, output, graphOut string) error {
 		args = append(args, "-overlay", cfg.Overlay)
 	}
 	env := append(os.Environ(), cfg.Env...)
+	toolexec := false
+	if cfg.ModCopy != nil {
+		args, env = cfg.ModCopy.apply(args, env, cfg.BuildArgs)
+		toolexec = true
+	}
 	if graphOut != "" || cfg.ReflectAllow != "" {
 		linker, err := PatchedLinker()
 		if err != nil {
 			return err
 		}
-		self, err := os.Executable()
-		if err != nil {
-			return err
-		}
 		var nonce [8]byte
 		rand.Read(nonce[:])
-		args = append(args, "-toolexec", self+" toolexec")
+		toolexec = true
 		env = append(env, envLinker+"="+linker, envNonce+"="+hex.EncodeToString(nonce[:]))
 		if graphOut != "" {
 			abs, err := filepath.Abs(graphOut)
@@ -105,6 +126,13 @@ func Build(cfg Config, output, graphOut string) error {
 			env = append(env, envAllow+"=")
 		}
 	}
+	if toolexec {
+		self, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		args = append(args, "-toolexec", self+" toolexec")
+	}
 	args = append(args, cfg.BuildArgs...)
 	args = append(args, cfg.Packages...)
 	cmd := exec.Command("go", args...)
@@ -124,3 +152,20 @@ type BuildError struct {
 }
 
 func (e *BuildError) Error() string { return fmt.Sprintf("go build: %v\n%s", e.Err, e.Output) }
+
+// selfHash identifies this go-treeshake executable, so that build cache
+// entries produced through the shim are not reused by a different version.
+func selfHash() string {
+	self, err := os.Executable()
+	if err != nil {
+		return "unknown"
+	}
+	f, err := os.Open(self)
+	if err != nil {
+		return "unknown"
+	}
+	defer f.Close()
+	h := sha256.New()
+	io.Copy(h, f)
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}

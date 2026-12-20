@@ -54,7 +54,13 @@ for v in "$@"; do
 	rm -rf "$tmp"
 	cat "$out/release.txt"
 
-	echo "-- go-treeshake test on go-treeshake itself"
-	"$out/go-treeshake" test -main ./cmd/go-treeshake -work "$out/dogfood" ./... > "$out/dogfood.txt" 2>&1; echo "exit $?"
-	rm -rf "$out/dogfood"
+	echo "-- third-party modules (scripts/verify-deps.sh)"
+	scripts/verify-deps.sh "$out/deps" > "$out/deps.txt" 2>&1; echo "exit $?"
+	rm -rf "$out"/deps/work-*
+	cat "$out/deps.txt"
+
+	echo "-- go-treeshake on itself (scripts/verify-self.sh)"
+	scripts/verify-self.sh "$out/self" > "$out/self.txt" 2>&1; echo "exit $?"
+	rm -rf "$out"/self/test "$out"/self/self-work "$out"/self/w1 "$out"/self/w2
+	cat "$out/self.txt"
 done
