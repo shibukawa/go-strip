@@ -78,7 +78,7 @@ func TestStdBlankImports(t *testing.T) {
 		t.Fatal(err)
 	}
 	work := t.TempDir()
-	tool := filepath.Join(work, "go-treeshake")
+	tool := filepath.Join(work, "go-treeshake"+exeSuffix)
 	run(t, root, "go", "build", "-o", tool, "./cmd/go-treeshake")
 
 	pkgs := listPackages(t)

@@ -35,7 +35,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Skip("slow")
 	}
 	dir := t.TempDir()
-	tool := filepath.Join(dir, "go-treeshake")
+	tool := filepath.Join(dir, "go-treeshake"+exeSuffix)
 	if b, err := exec.Command("go", "build", "-o", tool, "../../cmd/go-treeshake").CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, b)
 	}
