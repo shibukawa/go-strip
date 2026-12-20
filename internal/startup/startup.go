@@ -19,7 +19,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -102,7 +101,7 @@ func Run(bin string, args []string, trace bool, timeout time.Duration) (*Result,
 		cmd = exec.Command(bin, args...)
 	}
 	cmd.Env = append(os.Environ(), "GOTREESHAKE_INIT_MARK=1")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	SetProcessGroup(cmd)
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
@@ -115,7 +114,7 @@ func Run(bin string, args []string, trace bool, timeout time.Duration) (*Result,
 	case err := <-done:
 		r.Exit = exitCode(err)
 	case <-ctx.Done():
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		killProcessGroup(cmd)
 		<-done
 		r.Exit = -1
 	}
