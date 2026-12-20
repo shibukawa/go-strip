@@ -131,3 +131,23 @@ func parseFloat(s string) (float64, error) {
 	}
 	return 1, nil
 }
+
+// cwd only reads the file system.
+func cwd() string { d, _ := os.Getwd(); return d }
+
+// enabled stands for a mode flag such as crypto/internal/fips140.Enabled.
+var enabled bool
+
+func gated() {
+	if !enabled {
+		return
+	}
+	os.Stdout.Write([]byte("self-test passed"))
+}
+
+func gatedPositive() {
+	if enabled {
+		os.Stdout.Write([]byte("self-test passed"))
+	}
+	registry["z"] = 3
+}

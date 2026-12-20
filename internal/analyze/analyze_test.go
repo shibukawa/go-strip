@@ -2,6 +2,7 @@ package analyze
 
 import (
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -58,4 +59,28 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("expected >5%% reduction: %d -> %d", fileSize(orig), fileSize(out))
 	}
 	_ = io.Discard
+}
+
+// TestDefaultFIPSMode: a program built to run in FIPS 140 mode by default is
+// recognized from its build information (-fips-inits refuses it).
+func TestDefaultFIPSMode(t *testing.T) {
+	for _, c := range []struct{ godebug, want string }{{"", ""}, {"godebug fips140=on\n", "on"}} {
+		dir := t.TempDir()
+		mod := "module example.com/f\n\ngo 1.24\n" + c.godebug
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(mod), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		exe := filepath.Join(dir, "f"+exeSuffix)
+		cmd := exec.Command("go", "build", "-o", exe, ".")
+		cmd.Dir = dir
+		if b, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, b)
+		}
+		if got := defaultFIPSMode(exe); got != c.want {
+			t.Errorf("godebug %q: defaultFIPSMode = %q, want %q", c.godebug, got, c.want)
+		}
+	}
 }

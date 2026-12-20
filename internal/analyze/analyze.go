@@ -5,6 +5,7 @@
 package analyze
 
 import (
+	"debug/buildinfo"
 	"encoding/json"
 	"fmt"
 	"go/token"
@@ -181,6 +182,11 @@ func Run(opt Options) (*Report, error) {
 		return nil, err
 	}
 	rep.SizeBefore = fileSize(baseline)
+	if opt.FIPSInits {
+		if mode := defaultFIPSMode(baseline); mode != "" {
+			return nil, fmt.Errorf("-fips-inits: the program is built to run in FIPS 140 mode by default (DefaultGODEBUG fips140=%s, from GOFIPS140, a godebug line in go.mod or a //go:debug directive); -fips-inits assumes FIPS mode is never enabled", mode)
+		}
+	}
 
 	base := map[string][]byte{}
 	if opt.SpecializeFmt || opt.FmtAuto || opt.SpecializeTemplate {
@@ -745,6 +751,9 @@ func analyzeRound(opt Options, g *graph.Graph, files map[string]*srcFile, dead, 
 
 	// 3. Map units to SSA functions.
 	k := purity.DefaultKnowledge()
+	if opt.FIPSInits {
+		k.AssumeFIPSDisabled()
+	}
 	an := purity.NewAnalyzer(prog, k)
 	an.MayRun = mayRun(prog, g)
 	type unitInfo struct {
@@ -907,7 +916,7 @@ func analyzeRound(opt Options, g *graph.Graph, files map[string]*srcFile, dead, 
 		}
 		d := Decision{Unit: ui.u.String(), File: fmt.Sprintf("%s:%d", ui.u.file, ui.u.line), Removed: cand[ui], OptedOut: ui.optedOut, Reason: ui.reason, Round: round}
 		if cand[ui] || ui.optedOut {
-			d.Warnings = panicWarnings(ui.fn)
+			d.Warnings = panicWarnings(k, ui.fn)
 			d.Deterministic = deterministic(ui.sum)
 		}
 		decisions[unitKey(ui.u)] = d
@@ -1190,7 +1199,27 @@ func touchesDead(writes, dead map[string]bool) bool {
 // helper (template.Must, regexp.MustCompile, ...). Removing those changes
 // behavior when the validated input is invalid. Incidental panics deep in
 // library code (index out of range, negative counts) are not reported.
-func panicWarnings(fn *ssa.Function) []string {
+// defaultFIPSMode returns the fips140 setting of the binary's default
+// GODEBUG ("on", "only", ...), or "" if it has none or it is "off".
+func defaultFIPSMode(exe string) string {
+	bi, err := buildinfo.ReadFile(exe)
+	if err != nil {
+		return ""
+	}
+	for _, s := range bi.Settings {
+		if s.Key != "DefaultGODEBUG" {
+			continue
+		}
+		for _, kv := range strings.Split(s.Value, ",") {
+			if v, ok := strings.CutPrefix(kv, "fips140="); ok && v != "off" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func panicWarnings(k *purity.Knowledge, fn *ssa.Function) []string {
 	var out []string
 	add := func(s string) {
 		for _, o := range out {
@@ -1202,7 +1231,11 @@ func panicWarnings(fn *ssa.Function) []string {
 	}
 	fns := append([]*ssa.Function{fn}, fn.AnonFuncs...)
 	for _, f := range fns {
+		reach := k.Reachable(f)
 		for _, b := range f.Blocks {
+			if reach != nil && !reach[b] {
+				continue // only runs in a mode the user ruled out
+			}
 			for _, instr := range b.Instrs {
 				switch in := instr.(type) {
 				case *ssa.Panic:
