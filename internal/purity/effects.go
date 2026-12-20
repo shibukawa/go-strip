@@ -169,11 +169,16 @@ type Analyzer struct {
 	Prog *ssa.Program
 	K    *Knowledge
 
-	sums      map[*ssa.Function]*Summary
-	inProg    map[*ssa.Function]bool
-	unstable  bool
-	impls     map[string][]*ssa.Function
-	runtimeTs []types.Type
+	sums   map[*ssa.Function]*Summary
+	inProg map[*ssa.Function]bool
+	// users[f] are the functions whose summaries used f's; stack is the
+	// chain of summaries being computed; provisional functions used a
+	// partial summary (recursion) and must be recomputed.
+	users       map[*ssa.Function]map[*ssa.Function]bool
+	stack       []*ssa.Function
+	provisional map[*ssa.Function]bool
+	impls       map[string][]*ssa.Function
+	runtimeTs   []types.Type
 
 	// MayRun, if set, reports whether a function can run in the program
 	// (it is in the binary or reachable from code that is). Stores in
@@ -187,67 +192,96 @@ type Analyzer struct {
 // NewAnalyzer creates an analyzer for prog.
 func NewAnalyzer(prog *ssa.Program, k *Knowledge) *Analyzer {
 	return &Analyzer{
-		Prog:   prog,
-		K:      k,
-		sums:   map[*ssa.Function]*Summary{},
-		inProg: map[*ssa.Function]bool{},
-		impls:  map[string][]*ssa.Function{},
+		Prog:        prog,
+		K:           k,
+		sums:        map[*ssa.Function]*Summary{},
+		inProg:      map[*ssa.Function]bool{},
+		users:       map[*ssa.Function]map[*ssa.Function]bool{},
+		provisional: map[*ssa.Function]bool{},
+		impls:       map[string][]*ssa.Function{},
 	}
 }
 
 // Summarize returns the (fixpoint) summary of fn.
+//
+// Summaries are computed depth first. A call that reaches a function still
+// being computed (recursion) gets its partial summary; the functions that saw
+// it are marked provisional and recomputed afterwards, and so are, when a
+// summary grows, the callers that used it, until nothing changes. (This used
+// to recompute every summary known so far, which was quadratic on large
+// programs.)
 func (a *Analyzer) Summarize(fn *ssa.Function) *Summary {
-	for {
-		a.unstable = false
-		s := a.summarize(fn)
-		if !a.unstable {
-			return s
-		}
-		// Recursion was encountered while computing; recompute everything
-		// that depended on an incomplete summary until nothing grows.
-		a.recomputeAll()
-		return a.sums[fn]
+	s := a.summarize(fn)
+	if len(a.provisional) == 0 {
+		return s
 	}
-}
-
-func (a *Analyzer) recomputeAll() {
-	for iter := 0; iter < 50; iter++ {
-		changed := false
-		fns := make([]*ssa.Function, 0, len(a.sums))
-		for fn := range a.sums {
-			fns = append(fns, fn)
+	work := make([]*ssa.Function, 0, len(a.provisional))
+	queued := map[*ssa.Function]bool{}
+	for f := range a.provisional {
+		work = append(work, f)
+		queued[f] = true
+	}
+	a.provisional = map[*ssa.Function]bool{}
+	for steps := 0; len(work) > 0 && steps < 1_000_000; steps++ {
+		f := work[len(work)-1]
+		work = work[:len(work)-1]
+		delete(queued, f)
+		old := a.sums[f]
+		if old.Unknown != "" || old.Fn.Blocks == nil {
+			continue // final: nothing can be added
 		}
-		for _, fn := range fns {
-			old := a.sums[fn]
-			if old.Unknown != "" || old.Fn.Blocks == nil {
-				continue
+		ns := a.computeTracked(f)
+		a.sums[f] = ns
+		if ns.size() != old.size() {
+			for caller := range a.users[f] {
+				if !queued[caller] {
+					queued[caller] = true
+					work = append(work, caller)
+				}
 			}
-			before := old.size()
-			ns := a.compute(fn)
-			if ns.size() != before {
-				changed = true
-			}
-			a.sums[fn] = ns
-		}
-		if !changed {
-			return
 		}
 	}
+	a.provisional = map[*ssa.Function]bool{}
+	return a.sums[fn]
 }
 
 func (a *Analyzer) summarize(fn *ssa.Function) *Summary {
+	if n := len(a.stack); n > 0 {
+		caller := a.stack[n-1]
+		u := a.users[fn]
+		if u == nil {
+			u = map[*ssa.Function]bool{}
+			a.users[fn] = u
+		}
+		u[caller] = true
+	}
 	if s, ok := a.sums[fn]; ok {
 		if a.inProg[fn] {
-			a.unstable = true
+			// Recursion: everything on the stack above fn used a
+			// partial summary.
+			for i := len(a.stack) - 1; i >= 0; i-- {
+				a.provisional[a.stack[i]] = true
+				if a.stack[i] == fn {
+					break
+				}
+			}
 		}
 		return s
 	}
 	// Optimistic placeholder for recursion.
 	a.sums[fn] = newSummary(fn)
 	a.inProg[fn] = true
-	s := a.compute(fn)
+	s := a.computeTracked(fn)
 	a.sums[fn] = s
 	delete(a.inProg, fn)
+	return s
+}
+
+// computeTracked computes fn's summary, recording which summaries it uses.
+func (a *Analyzer) computeTracked(fn *ssa.Function) *Summary {
+	a.stack = append(a.stack, fn)
+	s := a.compute(fn)
+	a.stack = a.stack[:len(a.stack)-1]
 	return s
 }
 

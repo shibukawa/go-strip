@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/pprof"
 	"sort"
 	"strings"
 	"time"
@@ -38,6 +39,13 @@ func main() {
 		usage()
 	}
 	var err error
+	if p := os.Getenv("GOTREESHAKE_CPUPROFILE"); p != "" && os.Args[1] != "toolexec" {
+		// Profiling go-treeshake itself (development).
+		if f, err := os.Create(p); err == nil {
+			pprof.StartCPUProfile(f)
+			defer pprof.StopCPUProfile()
+		}
+	}
 	if os.Args[1] != "toolexec" {
 		if err := toolchain.RedirectModCache(); err != nil {
 			fmt.Fprintln(os.Stderr, "go-treeshake:", err)

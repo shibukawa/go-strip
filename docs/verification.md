@@ -183,6 +183,37 @@ Found and fixed with these:
   (`GOTOOLCHAIN=local`), so GOROOT keeps a path that may be overlaid; names are mapped back as for
   module copies. (Not on Windows, where it reports how to avoid it.)
 
+## Build time
+
+`go-treeshake build` analyzes and relinks the program several times, so it is much slower than
+`go build` (0.1–0.2 s here with a warm build cache). Measured on the machine above, Go 1.27.1, default
+options, warm build cache:
+
+| program | binary | before the speedup | now |
+|---|---:|---:|---:|
+| testdata/hello | 2.3 MB | 2.3 s | 2.5 s |
+| testdata/cli | 4.7 MB | 5.1 s | 3.3 s |
+| testdata/rpcdemo | 8.5 MB | 17.6 s | 11.5 s |
+| an Ebitengine game | 15 MB | 75.5 s | 13.6 s |
+| guigui `example/calc` | 20 MB | 77.7 s | 14.3 s |
+| an AI assistant command | 24 MB | 45.4 s | 21.2 s |
+| a document tool | 52 MB | 106.4 s | 25.8 s |
+| the same tool's largest command | 62 MB | 167 s | 40.2 s |
+| a container build tool | 56 MB | 215.0 s | 46.2 s |
+
+Two changes made the difference, with identical results (the same initializers removed, the same sizes):
+
+* **Recursion in the effect analysis.** A function reaching a summary still being computed used to make
+  the analysis recompute every summary known so far, up to 50 times; on large programs this was most of
+  the time. Now only the functions that saw a partial summary are recomputed, and their callers only
+  when a summary grows.
+* **Static references of initializers.** For every initializer the code it may run is walked to collect
+  the variables it reads. The facts of each function (variables, types converted to interfaces, calls)
+  are now extracted once and shared, and interface calls are resolved incrementally with a cache.
+
+What remains is mostly loading and type-checking the packages and building SSA (twice: the first and
+the last round), and the relinks (one per round, typically 5–7).
+
 ## Standard library blank-import sweep
 
 For each importable standard library package (`go list std` without internal, vendor and cmd), a

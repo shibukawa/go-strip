@@ -240,6 +240,9 @@ How each of these is decided is described in [docs/design.md](docs/design.md).
 
 ## Limitations
 
+* A build takes seconds for small programs and up to about a minute for 50–60 MB ones (several analyses
+  and relinks; see [build time](docs/verification.md#build-time)), so use it for release builds rather than
+  every edit-compile cycle.
 * The go command refuses overlays of files in the module cache, so go-treeshake builds the third-party
   packages it may rewrite from copies (in the user cache directory, `go-treeshake/mods`) through a
   separate `go.mod` with `replace` directives (`-modfile`), and maps file names and module information
