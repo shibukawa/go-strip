@@ -236,6 +236,7 @@ func opaque(fn *ssa.Function) *Summary {
 	for i, p := range fn.Params {
 		if hasPointers(p.Type()) {
 			s.WritesParam[i] = true
+			s.WritesParamDeep[i] = true
 			s.RetParam[i] = true
 		}
 	}
@@ -255,6 +256,7 @@ func (k *Knowledge) Model(a *Analyzer, fn *ssa.Function) *Summary {
 		// Writes the Once, calls f once.
 		s := newSummary(fn)
 		s.WritesParam[0] = true
+		s.WritesParamDeep[0] = true
 		s.CallsParam[1] = true
 		return s
 	case "sync.OnceFunc", "sync.OnceValue", "sync.OnceValues":

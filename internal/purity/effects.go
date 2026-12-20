@@ -29,7 +29,7 @@ type objKind uint8
 
 const (
 	kFresh   objKind = iota // memory allocated by this function (or by a callee on its behalf)
-	kParam                  // memory reachable from parameter i
+	kParam                  // memory reachable from parameter i (fld 0: what it points to directly; 1: anything further)
 	kFreeVar                // memory reachable from closure free variable i
 	kGlobal                 // package-level variable g
 	kUnknown                // anything
@@ -43,7 +43,8 @@ type obj struct {
 	site any // allocation site for kFresh
 	// fld distinguishes the top-level fields of fresh objects (0 = the
 	// whole object). Deeper nesting is merged into the top-level field so
-	// that the abstraction stays finite.
+	// that the abstraction stays finite. For kParam, fld 1 is the memory
+	// reachable from the parameter beyond the object it points to.
 	fld int
 }
 
@@ -78,12 +79,17 @@ type Summary struct {
 	WritesGlobals map[*ssa.Global]bool
 	ReadsGlobals  map[*ssa.Global]bool
 	WritesParam   []bool // indexed like fn.Params (receiver first)
-	WritesFreeVar []bool
-	CallsParam    []bool // invokes the function value passed as param i
-	CallsFreeVar  []bool
-	RetParam      []bool // result may point into memory reachable from param i
-	RetFreeVar    []bool // result may point into memory reachable from free var i
-	RetGlobals    map[*ssa.Global]bool
+	// WritesParamDeep[i]: the writes through parameter i may reach beyond
+	// the object it points to (p.next.x = 1, not only p.x = 1). Otherwise
+	// the caller only has to consider the object it passed written, not
+	// everything reachable from it.
+	WritesParamDeep []bool
+	WritesFreeVar   []bool
+	CallsParam      []bool // invokes the function value passed as param i
+	CallsFreeVar    []bool
+	RetParam        []bool // result may point into memory reachable from param i
+	RetFreeVar      []bool // result may point into memory reachable from free var i
+	RetGlobals      map[*ssa.Global]bool
 	// Unknown, if non-empty, means the function may do anything; it is the
 	// reason (for diagnostics).
 	Unknown string
@@ -97,24 +103,25 @@ type Summary struct {
 
 func newSummary(fn *ssa.Function) *Summary {
 	return &Summary{
-		Fn:            fn,
-		WritesGlobals: map[*ssa.Global]bool{},
-		ReadsGlobals:  map[*ssa.Global]bool{},
-		RetGlobals:    map[*ssa.Global]bool{},
-		OpaqueCalls:   map[*ssa.Function]bool{},
-		WritesParam:   make([]bool, len(fn.Params)),
-		CallsParam:    make([]bool, len(fn.Params)),
-		RetParam:      make([]bool, len(fn.Params)),
-		WritesFreeVar: make([]bool, len(fn.FreeVars)),
-		CallsFreeVar:  make([]bool, len(fn.FreeVars)),
-		RetFreeVar:    make([]bool, len(fn.FreeVars)),
+		Fn:              fn,
+		WritesGlobals:   map[*ssa.Global]bool{},
+		ReadsGlobals:    map[*ssa.Global]bool{},
+		RetGlobals:      map[*ssa.Global]bool{},
+		OpaqueCalls:     map[*ssa.Function]bool{},
+		WritesParam:     make([]bool, len(fn.Params)),
+		WritesParamDeep: make([]bool, len(fn.Params)),
+		CallsParam:      make([]bool, len(fn.Params)),
+		RetParam:        make([]bool, len(fn.Params)),
+		WritesFreeVar:   make([]bool, len(fn.FreeVars)),
+		CallsFreeVar:    make([]bool, len(fn.FreeVars)),
+		RetFreeVar:      make([]bool, len(fn.FreeVars)),
 	}
 }
 
 // size is a monotone measure used to detect fixpoint convergence.
 func (s *Summary) size() int {
 	n := len(s.WritesGlobals) + len(s.ReadsGlobals) + len(s.RetGlobals) + len(s.OpaqueCalls)
-	for _, bs := range [][]bool{s.WritesParam, s.WritesFreeVar, s.CallsParam, s.CallsFreeVar, s.RetParam, s.RetFreeVar} {
+	for _, bs := range [][]bool{s.WritesParam, s.WritesParamDeep, s.WritesFreeVar, s.CallsParam, s.CallsFreeVar, s.RetParam, s.RetFreeVar} {
 		for _, b := range bs {
 			if b {
 				n++
@@ -374,6 +381,10 @@ func (fa *funcAnalysis) loc(v ssa.Value) locset {
 
 // contentsOf returns what may be stored inside o.
 func (fa *funcAnalysis) contentsOf(o obj) locset {
+	if o.k == kParam {
+		o.fld = 1
+		return locset{o: {}}
+	}
 	if o.k != kFresh {
 		return locset{o: {}}
 	}
@@ -466,6 +477,9 @@ func (fa *funcAnalysis) write(objs locset, what string) {
 		case kFresh:
 		case kParam:
 			fa.s.WritesParam[o.i] = true
+			if o.fld != 0 {
+				fa.s.WritesParamDeep[o.i] = true
+			}
 		case kFreeVar:
 			fa.s.WritesFreeVar[o.i] = true
 		case kGlobal:
@@ -1049,7 +1063,11 @@ func (fa *funcAnalysis) applyCallee(callee *ssa.Function, closure *ssa.MakeClosu
 		r := fa.reach(l)
 		all.addAll(r)
 		if i < len(s.WritesParam) && s.WritesParam[i] {
-			fa.write(r, "callee write")
+			if s.WritesParamDeep[i] {
+				fa.write(r, "callee write")
+			} else {
+				fa.write(l, "callee write")
+			}
 		}
 	}
 	// Free variables of a closure callee.

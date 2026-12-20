@@ -151,3 +151,32 @@ func gatedPositive() {
 	}
 	registry["z"] = 3
 }
+
+// Writes through a parameter that stay in the object it points to do not
+// write what that object points to.
+type node struct {
+	next *node
+	v    int
+}
+
+type holder struct{ p *node }
+
+var gNode = &node{}
+
+func setV(n *node)                     { n.v = 1 }
+func setNextV(n *node)                 { n.next.v = 1 }
+func setViaValue(h holder)             { h.p.v = 1 }
+func setViaPtrPtr(pp **node)           { (*pp).v = 1 }
+func setViaSlice(ns []*node)           { ns[0].v = 1 }
+func setViaIface(x interface{ set() }) { x.set() }
+func (n *node) set()                   { n.v = 2 }
+func shallowCaller()                   { n := &node{next: gNode}; setV(n) }
+func deepCaller()                      { n := &node{next: gNode}; setNextV(n) }
+func valueCaller()                     { setViaValue(holder{p: gNode}) }
+func ptrPtrCaller()                    { x := gNode; setViaPtrPtr(&x) }
+func sliceCaller()                     { setViaSlice([]*node{gNode}) }
+func ifaceCaller()                     { setViaIface(gNode) }
+func shallowTwiceCaller()              { n := &node{next: gNode}; setVTwice(n) }
+func setVTwice(n *node)                { setV(n); setV(n) }
+func deepTwiceCaller()                 { setVOf(&node{next: gNode}) }
+func setVOf(n *node)                   { setV(n.next) }
