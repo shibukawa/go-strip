@@ -1,0 +1,129 @@
+// Package toolchain builds and drives a lightly patched copy of the Go linker
+// (cmd/link) that dumps the complete reachable symbol graph after dead code
+// elimination.
+//
+// The stock linker's -dumpdep flag only prints the first edge through which
+// each symbol was discovered (a spanning tree), which is not enough to decide
+// whether a symbol is reachable *only* through package initialization. The
+// patched linker is built from the installed GOROOT sources with `go build
+// -overlay`, so it always matches the toolchain that compiles the program and
+// it works for every GOOS/GOARCH the toolchain supports (ELF, PE, Mach-O and
+// wasm output alike).
+package toolchain
+
+import (
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+//go:embed gostrip_dump.go.txt
+var dumpSource string
+
+// Anchors in cmd/link/internal/ld/deadcode.go that the patch hooks into.
+const (
+	anchorMark = "	if symIdx != 0 && !d.ldr.AttrReachable(symIdx) {\n"
+	anchorEnd  = "	if *flagPruneWeakMap {\n		d.mapinitcleanup()\n	}\n}\n"
+	// When reflection may call any exported method ("reflectSeen"), the
+	// linker keeps exported methods of every type used in interfaces. The
+	// patch lets an allowlist restrict that to selected receiver types.
+	anchorReflect = "if (d.reflectSeen && (m.isExported() || d.dynlink)) ||"
+)
+
+// GoEnv returns the value of a `go env` variable.
+func GoEnv(name string) (string, error) {
+	out, err := exec.Command("go", "env", name).Output()
+	if err != nil {
+		return "", fmt.Errorf("go env %s: %w", name, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// PatchedLinker returns the path of the graph-dumping linker for the current
+// toolchain, building it on first use.
+func PatchedLinker() (string, error) {
+	goroot, err := GoEnv("GOROOT")
+	if err != nil {
+		return "", err
+	}
+	version, err := GoEnv("GOVERSION")
+	if err != nil {
+		return "", err
+	}
+	deadcodePath := filepath.Join(goroot, "src", "cmd", "link", "internal", "ld", "deadcode.go")
+	orig, err := os.ReadFile(deadcodePath)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	h.Write([]byte(version))
+	h.Write([]byte(goroot))
+	h.Write(orig)
+	h.Write([]byte(dumpSource))
+	key := hex.EncodeToString(h.Sum(nil))[:16]
+
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		cache = os.TempDir()
+	}
+	dir := filepath.Join(cache, "go-strip", key)
+	exe := filepath.Join(dir, "link")
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	if _, err := os.Stat(exe); err == nil {
+		return exe, nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+
+	src := string(orig)
+	if strings.Count(src, anchorMark) != 1 || strings.Count(src, anchorEnd) != 1 || strings.Count(src, anchorReflect) != 1 {
+		return "", fmt.Errorf("cannot patch %s: anchors not found (unsupported Go version %s?)", deadcodePath, version)
+	}
+	src = strings.Replace(src, anchorMark, anchorMark+"\t\tif parent == 0 {\n\t\t\tgostripRoots = append(gostripRoots, symIdx)\n\t\t}\n", 1)
+	src = strings.Replace(src, anchorEnd, "	if *flagPruneWeakMap {\n		d.mapinitcleanup()\n	}\n	gostripDumpGraph(&d)\n}\n", 1)
+
+	// Same line, but also record which methods are kept only because of
+	// reflection (the rest of the condition is unchanged).
+	const reflectLine = "if (d.reflectSeen && (m.isExported() || d.dynlink)) || d.ifaceMethod[m.m] || d.genericIfaceMethod[m.m.name] {"
+	if strings.Count(src, reflectLine) != 1 {
+		return "", fmt.Errorf("cannot patch %s: method marking condition changed (unsupported Go version %s?)", deadcodePath, version)
+	}
+	src = strings.Replace(src, reflectLine, "if gostripMarkMethod(&d, m, d.reflectSeen && (m.isExported() || d.dynlink), d.ifaceMethod[m.m] || d.genericIfaceMethod[m.m.name]) {", 1)
+
+	patched := filepath.Join(dir, "deadcode.go")
+	dump := filepath.Join(dir, "gostrip_dump.go")
+	if err := os.WriteFile(patched, []byte(src), 0o644); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(dump, []byte(dumpSource), 0o644); err != nil {
+		return "", err
+	}
+	ov := map[string]map[string]string{"Replace": {
+		deadcodePath: patched,
+		filepath.Join(filepath.Dir(deadcodePath), "gostrip_dump.go"): dump,
+	}}
+	ovData, _ := json.Marshal(ov)
+	ovPath := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(ovPath, ovData, 0o644); err != nil {
+		return "", err
+	}
+	tmp := exe + ".tmp"
+	cmd := exec.Command("go", "build", "-overlay", ovPath, "-o", tmp, "cmd/link")
+	// The linker must be built for the host, whatever the target is.
+	cmd.Env = append(os.Environ(), "GOOS=", "GOARCH=", "CGO_ENABLED=0", "GOFLAGS=")
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("building patched linker: %w", err)
+	}
+	return exe, os.Rename(tmp, exe)
+}

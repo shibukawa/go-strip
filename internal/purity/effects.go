@@ -1,0 +1,1089 @@
+// Package purity implements a flow-insensitive, field-insensitive effect
+// analysis over SSA. For each function it computes which package-level
+// variables it may read or write (transitively), which parameters it may write
+// through, and whether it does something the analysis cannot model (channel
+// operations, goroutines, unresolvable dynamic calls, I/O via unknown
+// assembly, ...).
+//
+// The goal is to decide whether a package initializer can be deleted without
+// observable change: it may only write variables that nothing else reads.
+//
+// Purely deterministic analysis is too conservative for real code (fmt writes
+// to a sync.Pool, the runtime touches its own globals, reflection uses caches,
+// assembly has no body). Those cases are covered by the hand-written models
+// in knowledge.go.
+package purity
+
+import (
+	"fmt"
+	"go/types"
+	"os"
+	"sort"
+	"strings"
+
+	"golang.org/x/tools/go/ssa"
+)
+
+type objKind uint8
+
+const (
+	kFresh   objKind = iota // memory allocated by this function (or by a callee on its behalf)
+	kParam                  // memory reachable from parameter i
+	kFreeVar                // memory reachable from closure free variable i
+	kGlobal                 // package-level variable g
+	kUnknown                // anything
+)
+
+// obj is an abstract memory object.
+type obj struct {
+	k    objKind
+	i    int
+	g    *ssa.Global
+	site any // allocation site for kFresh
+	// fld distinguishes the top-level fields of fresh objects (0 = the
+	// whole object). Deeper nesting is merged into the top-level field so
+	// that the abstraction stays finite.
+	fld int
+}
+
+func (o obj) base() obj { o.fld = 0; return o }
+
+var unknownObj = obj{k: kUnknown}
+
+type locset map[obj]struct{}
+
+func (s locset) add(o obj) bool {
+	if _, ok := s[o]; ok {
+		return false
+	}
+	s[o] = struct{}{}
+	return true
+}
+
+func (s locset) addAll(t locset) bool {
+	changed := false
+	for o := range t {
+		if s.add(o) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// Summary describes the effects of calling a function.
+type Summary struct {
+	Fn *ssa.Function
+
+	WritesGlobals map[*ssa.Global]bool
+	ReadsGlobals  map[*ssa.Global]bool
+	WritesParam   []bool // indexed like fn.Params (receiver first)
+	WritesFreeVar []bool
+	CallsParam    []bool // invokes the function value passed as param i
+	CallsFreeVar  []bool
+	RetParam      []bool // result may point into memory reachable from param i
+	RetFreeVar    []bool // result may point into memory reachable from free var i
+	RetGlobals    map[*ssa.Global]bool
+	// Unknown, if non-empty, means the function may do anything; it is the
+	// reason (for diagnostics).
+	Unknown string
+	// Opaque is set for summaries that come from the knowledge base rather
+	// than from the body. Their global reads are not modeled.
+	Opaque bool
+	// OpaqueCalls lists opaque functions called (transitively). The caller
+	// may use another source (the linker graph) to approximate their reads.
+	OpaqueCalls map[*ssa.Function]bool
+}
+
+func newSummary(fn *ssa.Function) *Summary {
+	return &Summary{
+		Fn:            fn,
+		WritesGlobals: map[*ssa.Global]bool{},
+		ReadsGlobals:  map[*ssa.Global]bool{},
+		RetGlobals:    map[*ssa.Global]bool{},
+		OpaqueCalls:   map[*ssa.Function]bool{},
+		WritesParam:   make([]bool, len(fn.Params)),
+		CallsParam:    make([]bool, len(fn.Params)),
+		RetParam:      make([]bool, len(fn.Params)),
+		WritesFreeVar: make([]bool, len(fn.FreeVars)),
+		CallsFreeVar:  make([]bool, len(fn.FreeVars)),
+		RetFreeVar:    make([]bool, len(fn.FreeVars)),
+	}
+}
+
+// size is a monotone measure used to detect fixpoint convergence.
+func (s *Summary) size() int {
+	n := len(s.WritesGlobals) + len(s.ReadsGlobals) + len(s.RetGlobals) + len(s.OpaqueCalls)
+	for _, bs := range [][]bool{s.WritesParam, s.WritesFreeVar, s.CallsParam, s.CallsFreeVar, s.RetParam, s.RetFreeVar} {
+		for _, b := range bs {
+			if b {
+				n++
+			}
+		}
+	}
+	if s.Unknown != "" {
+		n += 1 << 20
+	}
+	return n
+}
+
+func (s *Summary) String() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s:", s.Fn)
+	if s.Unknown != "" {
+		fmt.Fprintf(&b, " UNKNOWN(%s)", s.Unknown)
+	}
+	b.WriteString(" writes=[")
+	b.WriteString(globalNames(s.WritesGlobals))
+	b.WriteString("] reads=[")
+	b.WriteString(globalNames(s.ReadsGlobals))
+	b.WriteString("]")
+	return b.String()
+}
+
+func globalNames(m map[*ssa.Global]bool) string {
+	var ns []string
+	for g := range m {
+		ns = append(ns, GlobalName(g))
+	}
+	sort.Strings(ns)
+	return strings.Join(ns, " ")
+}
+
+// GlobalName returns "pkgpath.Name" for a global.
+func GlobalName(g *ssa.Global) string {
+	if g.Pkg == nil {
+		return g.Name()
+	}
+	return g.Pkg.Pkg.Path() + "." + g.Name()
+}
+
+// FuncName returns a linker-style name for diagnostics and knowledge matching,
+// e.g. "fmt.Sprintf" or "sync.(*Once).Do".
+func FuncName(fn *ssa.Function) string {
+	return fn.String()
+}
+
+// Analyzer computes and caches summaries.
+type Analyzer struct {
+	Prog *ssa.Program
+	K    *Knowledge
+
+	sums      map[*ssa.Function]*Summary
+	inProg    map[*ssa.Function]bool
+	unstable  bool
+	impls     map[string][]*ssa.Function
+	runtimeTs []types.Type
+}
+
+// NewAnalyzer creates an analyzer for prog.
+func NewAnalyzer(prog *ssa.Program, k *Knowledge) *Analyzer {
+	return &Analyzer{
+		Prog:   prog,
+		K:      k,
+		sums:   map[*ssa.Function]*Summary{},
+		inProg: map[*ssa.Function]bool{},
+		impls:  map[string][]*ssa.Function{},
+	}
+}
+
+// Summarize returns the (fixpoint) summary of fn.
+func (a *Analyzer) Summarize(fn *ssa.Function) *Summary {
+	for {
+		a.unstable = false
+		s := a.summarize(fn)
+		if !a.unstable {
+			return s
+		}
+		// Recursion was encountered while computing; recompute everything
+		// that depended on an incomplete summary until nothing grows.
+		a.recomputeAll()
+		return a.sums[fn]
+	}
+}
+
+func (a *Analyzer) recomputeAll() {
+	for iter := 0; iter < 50; iter++ {
+		changed := false
+		fns := make([]*ssa.Function, 0, len(a.sums))
+		for fn := range a.sums {
+			fns = append(fns, fn)
+		}
+		for _, fn := range fns {
+			old := a.sums[fn]
+			if old.Unknown != "" || old.Fn.Blocks == nil {
+				continue
+			}
+			before := old.size()
+			ns := a.compute(fn)
+			if ns.size() != before {
+				changed = true
+			}
+			a.sums[fn] = ns
+		}
+		if !changed {
+			return
+		}
+	}
+}
+
+func (a *Analyzer) summarize(fn *ssa.Function) *Summary {
+	if s, ok := a.sums[fn]; ok {
+		if a.inProg[fn] {
+			a.unstable = true
+		}
+		return s
+	}
+	// Optimistic placeholder for recursion.
+	a.sums[fn] = newSummary(fn)
+	a.inProg[fn] = true
+	s := a.compute(fn)
+	a.sums[fn] = s
+	delete(a.inProg, fn)
+	return s
+}
+
+func (a *Analyzer) compute(fn *ssa.Function) *Summary {
+	if m := a.K.Model(a, fn); m != nil {
+		return m
+	}
+	if fn.Blocks == nil {
+		return a.K.BodylessModel(fn)
+	}
+	fa := &funcAnalysis{a: a, fn: fn, s: newSummary(fn), locs: map[ssa.Value]locset{}, contents: map[obj]locset{}, fields: map[obj][]obj{}}
+	fa.run()
+	return fa.s
+}
+
+type funcAnalysis struct {
+	a        *Analyzer
+	fn       *ssa.Function
+	s        *Summary
+	locs     map[ssa.Value]locset
+	contents map[obj]locset
+	fields   map[obj][]obj // base object -> field objects seen
+	changed  bool
+	cur      ssa.Instruction
+}
+
+func (fa *funcAnalysis) unknown(format string, args ...any) {
+	if fa.s.Unknown == "" {
+		fa.s.Unknown = fmt.Sprintf(format, args...)
+	}
+}
+
+func hasPointers(t types.Type) bool {
+	switch t := t.Underlying().(type) {
+	case *types.Basic:
+		return t.Kind() == types.UnsafePointer
+	case *types.Struct:
+		for i := 0; i < t.NumFields(); i++ {
+			if hasPointers(t.Field(i).Type()) {
+				return true
+			}
+		}
+		return false
+	case *types.Array:
+		return hasPointers(t.Elem())
+	case *types.Tuple:
+		for i := 0; i < t.Len(); i++ {
+			if hasPointers(t.At(i).Type()) {
+				return true
+			}
+		}
+		return false
+	case *types.TypeParam:
+		return true
+	}
+	return true
+}
+
+// loc returns the abstract objects v may point to.
+func (fa *funcAnalysis) loc(v ssa.Value) locset {
+	if s, ok := fa.locs[v]; ok {
+		return s
+	}
+	s := locset{}
+	fa.locs[v] = s
+	switch v := v.(type) {
+	case *ssa.Parameter:
+		if hasPointers(v.Type()) {
+			for i, p := range fa.fn.Params {
+				if p == v {
+					s.add(obj{k: kParam, i: i})
+				}
+			}
+		}
+	case *ssa.FreeVar:
+		for i, p := range fa.fn.FreeVars {
+			if p == v {
+				s.add(obj{k: kFreeVar, i: i})
+			}
+		}
+	case *ssa.Global:
+		s.add(obj{k: kGlobal, g: v})
+	case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap, *ssa.MakeChan, *ssa.MakeClosure:
+		s.add(obj{k: kFresh, site: v})
+	case *ssa.Const, *ssa.Function, *ssa.Builtin:
+		// no memory
+	}
+	return s
+}
+
+// contentsOf returns what may be stored inside o.
+func (fa *funcAnalysis) contentsOf(o obj) locset {
+	if o.k != kFresh {
+		return locset{o: {}}
+	}
+	if o.fld == 0 {
+		// The whole object: everything stored in any of its fields.
+		out := locset{}
+		out.addAll(fa.cell(o))
+		for _, f := range fa.fields[o] {
+			out.addAll(fa.cell(f))
+		}
+		return out
+	}
+	out := locset{}
+	out.addAll(fa.cell(o))
+	out.addAll(fa.cell(o.base()))
+	return out
+}
+
+// cell returns the exact storage set for o (used for stores).
+func (fa *funcAnalysis) cell(o obj) locset {
+	c, ok := fa.contents[o]
+	if !ok {
+		c = locset{}
+		fa.contents[o] = c
+		if o.fld != 0 {
+			b := o.base()
+			fa.fields[b] = append(fa.fields[b], o)
+		}
+	}
+	return c
+}
+
+// fieldOf returns the locations of field f of the objects in s.
+func (fa *funcAnalysis) fieldOf(s locset, f int) locset {
+	out := locset{}
+	for o := range s {
+		if o.k == kFresh && o.fld == 0 {
+			o.fld = f + 1
+		}
+		out.add(o)
+	}
+	return out
+}
+
+// reach returns the transitive closure of objects reachable from s.
+func (fa *funcAnalysis) reach(s locset) locset {
+	out := locset{}
+	var stack []obj
+	for o := range s {
+		if out.add(o) {
+			stack = append(stack, o)
+		}
+	}
+	for len(stack) > 0 {
+		o := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for c := range fa.contentsOf(o) {
+			if out.add(c) {
+				stack = append(stack, c)
+			}
+		}
+	}
+	return out
+}
+
+func (fa *funcAnalysis) flow(dst ssa.Value, src locset) {
+	if fa.loc(dst).addAll(src) {
+		fa.changed = true
+	}
+}
+
+func (fa *funcAnalysis) storeInto(objs locset, val locset) {
+	for o := range objs {
+		if o.k == kFresh {
+			if fa.cell(o).addAll(val) {
+				fa.changed = true
+			}
+		}
+	}
+}
+
+func (fa *funcAnalysis) write(objs locset, what string) {
+	for o := range objs {
+		switch o.k {
+		case kFresh:
+		case kParam:
+			fa.s.WritesParam[o.i] = true
+		case kFreeVar:
+			fa.s.WritesFreeVar[o.i] = true
+		case kGlobal:
+			if !fa.s.WritesGlobals[o.g] && debugWrite != "" && strings.Contains(GlobalName(o.g), debugWrite) {
+				fmt.Fprintf(os.Stderr, "go-strip debug: %s writes %s (%s) at %v: %v\n", fa.fn, GlobalName(o.g), what, fa.fn.Prog.Fset.Position(fa.cur.Pos()), fa.cur)
+			}
+			fa.s.WritesGlobals[o.g] = true
+		case kUnknown:
+			fa.unknown("%s through unknown pointer", what)
+		}
+	}
+}
+
+func (fa *funcAnalysis) read(objs locset) {
+	for o := range objs {
+		if o.k == kGlobal {
+			fa.s.ReadsGlobals[o.g] = true
+		}
+	}
+}
+
+func (fa *funcAnalysis) load(addr locset) locset {
+	fa.read(addr)
+	out := locset{}
+	for o := range addr {
+		out.addAll(fa.contentsOf(o))
+	}
+	return out
+}
+
+// returningBlocks returns the blocks from which a normal return is
+// reachable. Blocks that can only end in a panic are excluded: their effects
+// cannot be observed by code that runs after the initializer completed
+// normally (the program dies, barring recover). Initializers that may panic
+// are flagged separately ("may panic" warnings) for the user to decide.
+func returningBlocks(fn *ssa.Function) map[*ssa.BasicBlock]bool {
+	ok := map[*ssa.BasicBlock]bool{}
+	var stack []*ssa.BasicBlock
+	for _, b := range fn.Blocks {
+		if len(b.Instrs) > 0 {
+			if _, isRet := b.Instrs[len(b.Instrs)-1].(*ssa.Return); isRet {
+				ok[b] = true
+				stack = append(stack, b)
+			}
+		}
+	}
+	for len(stack) > 0 {
+		b := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, p := range b.Preds {
+			if !ok[p] {
+				ok[p] = true
+				stack = append(stack, p)
+			}
+		}
+	}
+	// Deferred calls and recover blocks run on panics too; keep them.
+	if fn.Recover != nil {
+		ok[fn.Recover] = true
+	}
+	return ok
+}
+
+func (fa *funcAnalysis) run() {
+	live := returningBlocks(fa.fn)
+	for iter := 0; iter < 30; iter++ {
+		fa.changed = false
+		for _, b := range fa.fn.Blocks {
+			if !live[b] {
+				continue
+			}
+			for _, instr := range b.Instrs {
+				fa.instr(instr)
+				if fa.s.Unknown != "" {
+					return
+				}
+			}
+		}
+		if !fa.changed {
+			break
+		}
+	}
+	// Results.
+	for _, b := range fa.fn.Blocks {
+		for _, instr := range b.Instrs {
+			if r, ok := instr.(*ssa.Return); ok {
+				for _, v := range r.Results {
+					for o := range fa.reach(fa.loc(v)) {
+						switch o.k {
+						case kParam:
+							fa.s.RetParam[o.i] = true
+						case kGlobal:
+							fa.s.RetGlobals[o.g] = true
+						case kFreeVar:
+							fa.s.RetFreeVar[o.i] = true
+						case kUnknown:
+							fa.unknown("returns untracked memory")
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// debugWrite (GOSTRIP_DEBUG_WRITE) prints where writes to matching globals
+// originate.
+var debugWrite = os.Getenv("GOSTRIP_DEBUG_WRITE")
+
+func (fa *funcAnalysis) instr(instr ssa.Instruction) {
+	fa.cur = instr
+	switch in := instr.(type) {
+	case *ssa.Store:
+		addr := fa.loc(in.Addr)
+		fa.write(addr, "store")
+		fa.storeInto(addr, fa.loc(in.Val))
+	case *ssa.MapUpdate:
+		m := fa.loc(in.Map)
+		fa.write(m, "map update")
+		v := locset{}
+		v.addAll(fa.loc(in.Key))
+		v.addAll(fa.loc(in.Value))
+		fa.storeInto(m, v)
+	case *ssa.UnOp:
+		switch in.Op.String() {
+		case "*":
+			fa.flow(in, fa.load(fa.loc(in.X)))
+		case "<-":
+			fa.unknown("channel receive")
+		}
+	case *ssa.FieldAddr:
+		fa.flow(in, fa.fieldOf(fa.loc(in.X), in.Field))
+	case *ssa.IndexAddr:
+		fa.flow(in, fa.loc(in.X))
+	case *ssa.Field:
+		fa.flow(in, fa.fieldOf(fa.loc(in.X), in.Field))
+	case *ssa.Index:
+		fa.flow(in, fa.loc(in.X))
+	case *ssa.Slice:
+		fa.flow(in, fa.loc(in.X))
+	case *ssa.Lookup:
+		if _, isMap := in.X.Type().Underlying().(*types.Map); isMap {
+			fa.flow(in, fa.load(fa.loc(in.X)))
+		}
+	case *ssa.ChangeType:
+		fa.flow(in, fa.loc(in.X))
+	case *ssa.Convert:
+		fa.flow(in, fa.loc(in.X))
+	case *ssa.MultiConvert:
+		fa.flow(in, fa.loc(in.X))
+	case *ssa.ChangeInterface:
+		fa.flow(in, fa.loc(in.X))
+	case *ssa.SliceToArrayPointer:
+		fa.flow(in, fa.loc(in.X))
+	case *ssa.TypeAssert:
+		fa.flow(in, fa.loc(in.X))
+	case *ssa.Extract:
+		fa.flow(in, fa.loc(in.Tuple))
+	case *ssa.MakeInterface:
+		fa.flow(in, fa.loc(in.X))
+		fa.flow(in, locset{obj{k: kFresh, site: in}: {}})
+	case *ssa.MakeClosure:
+		self := obj{k: kFresh, site: in}
+		fa.loc(in).add(self)
+		for _, b := range in.Bindings {
+			if fa.cell(self).addAll(fa.loc(b)) {
+				fa.changed = true
+			}
+		}
+	case *ssa.Phi:
+		for _, e := range in.Edges {
+			fa.flow(in, fa.loc(e))
+		}
+	case *ssa.Range:
+		fa.flow(in, fa.loc(in.X))
+	case *ssa.Next:
+		if !in.IsString {
+			fa.flow(in, fa.load(fa.loc(in.Iter)))
+		}
+	case *ssa.Call:
+		fa.call(in.Common(), in)
+	case *ssa.Defer:
+		fa.call(in.Common(), nil)
+	case *ssa.Go:
+		fa.unknown("go statement")
+	case *ssa.Send:
+		fa.unknown("channel send")
+	case *ssa.Select:
+		fa.unknown("select")
+	case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap, *ssa.MakeChan:
+		fa.loc(in.(ssa.Value))
+	case *ssa.Panic, *ssa.Return, *ssa.If, *ssa.Jump, *ssa.RunDefers, *ssa.DebugRef, *ssa.BinOp:
+	}
+}
+
+// argLocs returns locs for each argument (receiver first for invokes).
+func (fa *funcAnalysis) argLocs(c *ssa.CallCommon) []locset {
+	var out []locset
+	if c.IsInvoke() {
+		out = append(out, fa.loc(c.Value))
+	}
+	for _, a := range c.Args {
+		out = append(out, fa.loc(a))
+	}
+	return out
+}
+
+func (fa *funcAnalysis) call(c *ssa.CallCommon, result ssa.Value) {
+	args := fa.argLocs(c)
+	// Passing a global's address to a callee counts as reading it.
+	for _, l := range args {
+		fa.read(l)
+	}
+	if b, ok := c.Value.(*ssa.Builtin); ok {
+		fa.builtin(b, c, args, result)
+		return
+	}
+	if c.IsInvoke() {
+		impls := fa.a.Implementations(c)
+		if impls == nil {
+			fa.unknown("unresolvable interface call %s.%s", c.Value.Type(), c.Method.Name())
+			return
+		}
+		for _, callee := range impls {
+			fa.applyCallee(callee, nil, c, args, result)
+		}
+		return
+	}
+	switch v := c.Value.(type) {
+	case *ssa.Function:
+		fa.applyCallee(v, nil, c, args, result)
+	case *ssa.MakeClosure:
+		fa.applyCallee(v.Fn.(*ssa.Function), v, c, args, result)
+	case *ssa.Parameter:
+		for i, p := range fa.fn.Params {
+			if p == v {
+				fa.s.CallsParam[i] = true
+			}
+		}
+		fa.dynamicResult(args, result)
+	case *ssa.FreeVar:
+		for i, p := range fa.fn.FreeVars {
+			if p == v {
+				fa.s.CallsFreeVar[i] = true
+			}
+		}
+		fa.dynamicResult(args, result)
+	case *ssa.UnOp:
+		// A captured function variable: resolved where the closure is
+		// created (see applyCallee).
+		if fv, ok := v.X.(*ssa.FreeVar); ok && v.Op.String() == "*" {
+			if _, resolved := localFuncValues(v); !resolved {
+				for i, p := range fa.fn.FreeVars {
+					if p == fv {
+						fa.s.CallsFreeVar[i] = true
+					}
+				}
+				fa.dynamicResult(args, result)
+				return
+			}
+		}
+		// Calling a function value loaded from a local variable, e.g. a
+		// recursive closure: var f func(); f = func() { ... f() ... }.
+		if fns, ok := localFuncValues(v); ok {
+			for _, fv := range fns {
+				switch fv := fv.(type) {
+				case *ssa.Function:
+					fa.applyCallee(fv, nil, c, args, result)
+				case *ssa.MakeClosure:
+					fa.applyCallee(fv.Fn.(*ssa.Function), fv, c, args, result)
+				}
+			}
+			return
+		}
+		fa.unknown("dynamic call of %s", c.Value)
+	default:
+		fa.unknown("dynamic call of %s", c.Value)
+	}
+}
+
+// localFuncValues resolves *p where p is a local variable cell (an Alloc,
+// possibly captured by closures as a free variable) whose every store is a
+// static function or a closure.
+func localFuncValues(load *ssa.UnOp) ([]ssa.Value, bool) {
+	if load.Op.String() != "*" {
+		return nil, false
+	}
+	var cell *ssa.Alloc
+	switch x := load.X.(type) {
+	case *ssa.Alloc:
+		cell = x
+	case *ssa.FreeVar:
+		// Find the binding in the parent's MakeClosure.
+		fn := x.Parent()
+		idx := -1
+		for i, fv := range fn.FreeVars {
+			if fv == x {
+				idx = i
+			}
+		}
+		if idx < 0 || fn.Parent() == nil {
+			return nil, false
+		}
+		for _, b := range fn.Parent().Blocks {
+			for _, instr := range b.Instrs {
+				if mc, ok := instr.(*ssa.MakeClosure); ok && mc.Fn == fn {
+					if a, ok := mc.Bindings[idx].(*ssa.Alloc); ok {
+						if cell != nil && cell != a {
+							return nil, false
+						}
+						cell = a
+					}
+				}
+			}
+		}
+	}
+	if cell == nil {
+		return nil, false
+	}
+	var out []ssa.Value
+	var visit func(v ssa.Value) bool
+	visit = func(v ssa.Value) bool {
+		for _, ref := range *v.Referrers() {
+			switch r := ref.(type) {
+			case *ssa.Store:
+				if r.Addr != v {
+					return false // the cell's address escapes
+				}
+				switch r.Val.(type) {
+				case *ssa.Function, *ssa.MakeClosure:
+					out = append(out, r.Val)
+				default:
+					if c, ok := r.Val.(*ssa.Const); !ok || !c.IsNil() {
+						return false
+					}
+				}
+			case *ssa.UnOp, *ssa.DebugRef:
+			case *ssa.MakeClosure:
+				// Captured: stores may happen inside the closure.
+				for i, b := range r.Bindings {
+					if b == v && !visit(r.Fn.(*ssa.Function).FreeVars[i]) {
+						return false
+					}
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if !visit(cell) || len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+// dynamicResult handles the dataflow of a call whose callee is decided by the
+// caller of this function (param/freevar call): effects are accounted for at
+// the caller, here we only make the result conservative.
+func (fa *funcAnalysis) dynamicResult(args []locset, result ssa.Value) {
+	for _, l := range args {
+		fa.write(fa.reach(l), "indirect call argument")
+	}
+	if result != nil {
+		site := obj{k: kFresh, site: result}
+		fa.flow(result, locset{site: {}})
+		if canHoldPointers(result.Type()) {
+			for _, l := range args {
+				fa.storeInto(locset{site: {}}, fa.reach(l))
+			}
+		}
+	}
+}
+
+// canHoldPointers reports whether the memory referenced by a value of type t
+// can contain pointers (e.g. false for []rune, *int, string).
+func canHoldPointers(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Slice:
+		return hasPointers(u.Elem())
+	case *types.Pointer:
+		return hasPointers(u.Elem())
+	case *types.Map:
+		return hasPointers(u.Key()) || hasPointers(u.Elem())
+	case *types.Chan:
+		return hasPointers(u.Elem())
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	case *types.Tuple:
+		for i := 0; i < u.Len(); i++ {
+			if canHoldPointers(u.At(i).Type()) {
+				return true
+			}
+		}
+		return false
+	case *types.Struct, *types.Array:
+		return hasPointers(u)
+	}
+	return true
+}
+
+// applyCallee applies the summary of callee at a call site. closure is the
+// MakeClosure the callee was created from, if any.
+func (fa *funcAnalysis) applyCallee(callee *ssa.Function, closure *ssa.MakeClosure, c *ssa.CallCommon, args []locset, result ssa.Value) {
+	if fa.a.K.CallSiteModel(fa, callee, c, args, result) {
+		return
+	}
+	s := fa.a.summarize(callee)
+	if s.Unknown != "" {
+		fa.unknown("calls %s: %s", callee, s.Unknown)
+		return
+	}
+	fa.mergeGlobals(s)
+	all := locset{}
+	for i, l := range args {
+		r := fa.reach(l)
+		all.addAll(r)
+		if i < len(s.WritesParam) && s.WritesParam[i] {
+			fa.write(r, "callee write")
+		}
+	}
+	// Free variables of a closure callee.
+	var bind []locset
+	if closure != nil {
+		for i, b := range closure.Bindings {
+			l := fa.reach(fa.loc(b))
+			bind = append(bind, l)
+			all.addAll(l)
+			if i < len(s.WritesFreeVar) && s.WritesFreeVar[i] {
+				fa.write(l, "closure write")
+			}
+		}
+	}
+	// Function values the callee invokes.
+	callArg := func(v ssa.Value) {
+		fa.invokeValue(v, all)
+	}
+	for i, called := range s.CallsParam {
+		if !called {
+			continue
+		}
+		var v ssa.Value
+		if c.IsInvoke() {
+			if i == 0 {
+				fa.unknown("callee invokes its receiver")
+				return
+			}
+			v = c.Args[i-1]
+		} else if i < len(c.Args) {
+			v = c.Args[i]
+		}
+		if v == nil {
+			fa.unknown("callee calls missing param")
+			return
+		}
+		callArg(v)
+	}
+	for i, called := range s.CallsFreeVar {
+		if !called {
+			continue
+		}
+		if closure == nil || i >= len(closure.Bindings) {
+			fa.unknown("calls free variable of unknown closure")
+			return
+		}
+		// The binding is a cell holding the function value: resolve the
+		// values stored into it in this (the creating) function.
+		if !fa.invokeCell(closure.Bindings[i], all) {
+			fa.unknown("closure calls captured function value")
+			return
+		}
+	}
+	if result != nil {
+		site := obj{k: kFresh, site: result}
+		ret := locset{site: {}}
+		inner := locset{}
+		for i, rp := range s.RetParam {
+			if rp && i < len(args) {
+				ret.addAll(fa.reach(args[i]))
+			}
+		}
+		for g := range s.RetGlobals {
+			ret.add(obj{k: kGlobal, g: g})
+		}
+		for i, rf := range s.RetFreeVar {
+			if !rf {
+				continue
+			}
+			if closure == nil || i >= len(bind) {
+				fa.unknown("returns state of an unknown closure")
+				return
+			}
+			ret.addAll(bind[i])
+		}
+		inner.addAll(all)
+		for g := range s.RetGlobals {
+			inner.add(obj{k: kGlobal, g: g})
+		}
+		fa.flow(result, ret)
+		if canHoldPointers(result.Type()) {
+			fa.storeInto(locset{site: {}}, inner)
+		}
+	}
+}
+
+func (fa *funcAnalysis) mergeGlobals(s *Summary) {
+	for g := range s.WritesGlobals {
+		fa.s.WritesGlobals[g] = true
+	}
+	for g := range s.ReadsGlobals {
+		fa.s.ReadsGlobals[g] = true
+	}
+	if s.Opaque {
+		fa.s.OpaqueCalls[s.Fn] = true
+	}
+	for f := range s.OpaqueCalls {
+		fa.s.OpaqueCalls[f] = true
+	}
+}
+
+// invokeCell accounts for calling the function stored in local cell v.
+func (fa *funcAnalysis) invokeCell(v ssa.Value, argsReach locset) bool {
+	cell, ok := v.(*ssa.Alloc)
+	if !ok {
+		return false
+	}
+	for _, ref := range *cell.Referrers() {
+		switch r := ref.(type) {
+		case *ssa.Store:
+			if r.Addr != cell {
+				return false
+			}
+			fa.invokeValue(r.Val, argsReach)
+		case *ssa.UnOp, *ssa.DebugRef, *ssa.MakeClosure:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// invokeValue accounts for a callee invoking the function value v.
+func (fa *funcAnalysis) invokeValue(v ssa.Value, argsReach locset) {
+	switch fv := v.(type) {
+	case *ssa.Function:
+		fa.applyIndirect(fv, nil, argsReach)
+	case *ssa.MakeClosure:
+		fa.applyIndirect(fv.Fn.(*ssa.Function), fv, argsReach)
+	case *ssa.Parameter:
+		for i, p := range fa.fn.Params {
+			if p == fv {
+				fa.s.CallsParam[i] = true
+			}
+		}
+	case *ssa.Const:
+		if fv.IsNil() {
+			return
+		}
+		fa.unknown("calls const func value")
+	default:
+		fa.unknown("callee invokes untracked function value %s", v)
+	}
+}
+
+func (fa *funcAnalysis) applyIndirect(fn *ssa.Function, closure *ssa.MakeClosure, argsReach locset) {
+	s := fa.a.summarize(fn)
+	if s.Unknown != "" {
+		fa.unknown("indirectly calls %s: %s", fn, s.Unknown)
+		return
+	}
+	fa.mergeGlobals(s)
+	for _, w := range s.WritesParam {
+		if w {
+			fa.write(argsReach, "indirect write")
+			break
+		}
+	}
+	if closure != nil {
+		for i, b := range closure.Bindings {
+			if i < len(s.WritesFreeVar) && s.WritesFreeVar[i] {
+				fa.write(fa.reach(fa.loc(b)), "closure write")
+			}
+		}
+	}
+	for _, c := range s.CallsParam {
+		if c {
+			fa.unknown("indirect callee calls its parameter")
+		}
+	}
+	for _, c := range s.CallsFreeVar {
+		if c {
+			fa.unknown("indirect callee calls captured function value")
+		}
+	}
+}
+
+func (fa *funcAnalysis) builtin(b *ssa.Builtin, c *ssa.CallCommon, args []locset, result ssa.Value) {
+	switch b.Name() {
+	case "append":
+		// May write into the backing array of the first argument.
+		fa.write(args[0], "append")
+		if result != nil {
+			fa.flow(result, args[0])
+			fa.flow(result, locset{obj{k: kFresh, site: result}: {}})
+			if canHoldPointers(result.Type()) {
+				v := locset{}
+				for _, l := range args[1:] {
+					v.addAll(fa.load(l))
+					v.addAll(l)
+				}
+				fa.storeInto(fa.loc(result), v)
+			}
+		}
+	case "copy":
+		fa.write(args[0], "copy")
+		fa.storeInto(args[0], fa.load(args[1]))
+	case "delete", "clear":
+		fa.write(args[0], b.Name())
+	case "close":
+		fa.unknown("close")
+	case "print", "println":
+		fa.unknown("print to stderr")
+	case "recover":
+		if result != nil {
+			fa.flow(result, locset{unknownObj: {}})
+		}
+	case "ssa:wrapnilchk":
+		if result != nil {
+			fa.flow(result, args[0])
+		}
+	default:
+		// len, cap, min, max, complex, real, imag, panic, unsafe.*
+		if result != nil && len(args) > 0 {
+			fa.flow(result, args[0])
+		}
+	}
+}
+
+// Implementations resolves an interface method call to all concrete methods
+// of run-time types implementing the interface (class hierarchy analysis
+// restricted to types that are converted to interfaces somewhere).
+func (a *Analyzer) Implementations(c *ssa.CallCommon) []*ssa.Function {
+	iface, ok := c.Value.Type().Underlying().(*types.Interface)
+	if !ok {
+		return nil
+	}
+	key := types.TypeString(c.Value.Type(), nil) + "." + c.Method.Name()
+	if fns, ok := a.impls[key]; ok {
+		return fns
+	}
+	if a.runtimeTs == nil {
+		a.runtimeTs = a.Prog.RuntimeTypes()
+	}
+	fns := []*ssa.Function{}
+	for _, t := range a.runtimeTs {
+		if types.IsInterface(t) || !types.Implements(t, iface) {
+			continue
+		}
+		sel := a.Prog.MethodSets.MethodSet(t).Lookup(c.Method.Pkg(), c.Method.Name())
+		if sel == nil {
+			continue
+		}
+		if fn := a.Prog.MethodValue(sel); fn != nil {
+			fns = append(fns, fn)
+		}
+	}
+	a.impls[key] = fns
+	return fns
+}
