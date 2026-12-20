@@ -59,6 +59,9 @@ func TestSummaries(t *testing.T) {
 	check("goroutineLocal", false)
 	check("sendGlobal", false, "events")
 	check("parseQ", false)
+	check("cwd", false)
+	check("gated", true)
+	check("gatedPositive", true)
 	// flag.String registers into flag.CommandLine: a live-state write.
 	f := an.Summarize(sp[0].Func("usesFlag"))
 	found := false
@@ -69,5 +72,34 @@ func TestSummaries(t *testing.T) {
 	}
 	if f.Unknown == "" && !found {
 		t.Errorf("usesFlag: expected write to flag.CommandLine or unknown, got %s", f)
+	}
+}
+
+// TestAssumeFalse: branches taken only when an AssumeFalse variable is true
+// (the FIPS 140 self-tests with -fips-inits) are not analyzed.
+func TestAssumeFalse(t *testing.T) {
+	cfg := &packages.Config{Mode: packages.LoadAllSyntax, Dir: "testdata/p"}
+	pkgs, err := packages.Load(cfg, ".")
+	if err != nil || packages.PrintErrors(pkgs) > 0 {
+		t.Fatal(err)
+	}
+	prog, sp := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics)
+	prog.Build()
+	k := DefaultKnowledge()
+	k.AssumeFalse["example.com/p.enabled"] = "test"
+	an := NewAnalyzer(prog, k)
+	if s := an.Summarize(sp[0].Func("gated")); s.Unknown != "" {
+		t.Errorf("gated: unknown %q, want pure", s.Unknown)
+	}
+	s := an.Summarize(sp[0].Func("gatedPositive"))
+	if s.Unknown != "" {
+		t.Fatalf("gatedPositive: unknown %q", s.Unknown)
+	}
+	found := false
+	for g := range s.WritesGlobals {
+		found = found || GlobalName(g) == "example.com/p.registry"
+	}
+	if !found {
+		t.Errorf("gatedPositive: the write after the branch was lost: %s", s)
 	}
 }

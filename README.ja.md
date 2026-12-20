@@ -86,7 +86,7 @@ size: 5361966 -> 2727702 bytes (-2634264, -49.13%)
 | `-no-reflect` | 有効 | `reflect` の `Method`/`MethodByName` が非定数の引数で呼ばれるとき、全型の exported メソッドではなく、その呼び出しに届きうる型のメソッドだけを残す |
 | `-no-runtime` | 有効 | プログラムが有効にできない実行トレーサと CPU プロファイラを runtime から取り除く（`runtime/trace` や `runtime/pprof` を使わない場合） |
 | `-no-deps` | 有効 | module cache にあるサードパーティのモジュールも書き換える。コピーからビルドし（`go.mod` は変更しない）、バイナリに入るファイル名とモジュール情報（`go version -m`、`runtime/debug.ReadBuildInfo`）は通常のビルドと同じになる |
-| `-fips-inits` | 無効 | FIPS 140 暗号モジュール内の初期化（自己テストの登録）も取り除く。`GODEBUG=fips140=on` で実行しないプログラム向け |
+| `-fips-inits` | 無効 | FIPS 140 暗号モジュール内の初期化（自己テストの登録）も取り除く。`GODEBUG=fips140=on` で実行しないプログラム向け。既定で FIPS モードになるビルド（`GOFIPS140`、`godebug fips140=on`）では使えない |
 | `-plan ファイル` | | プランファイルに従い、更新する（後述） |
 | `-v` | | すべての判断と理由を表示する |
 | `-work ディレクトリ` | 一時ディレクトリ | 生成した overlay と途中のビルドを残す |

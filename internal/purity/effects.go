@@ -531,6 +531,13 @@ func returningBlocks(fn *ssa.Function) map[*ssa.BasicBlock]bool {
 
 func (fa *funcAnalysis) run() {
 	live := returningBlocks(fa.fn)
+	if reach := fa.a.K.Reachable(fa.fn); reach != nil {
+		for b := range live {
+			if !reach[b] {
+				delete(live, b)
+			}
+		}
+	}
 	for iter := 0; iter < 30; iter++ {
 		fa.changed = false
 		for _, b := range fa.fn.Blocks {
@@ -550,6 +557,9 @@ func (fa *funcAnalysis) run() {
 	}
 	// Results.
 	for _, b := range fa.fn.Blocks {
+		if !live[b] {
+			continue
+		}
 		for _, instr := range b.Instrs {
 			if r, ok := instr.(*ssa.Return); ok {
 				for _, v := range r.Results {

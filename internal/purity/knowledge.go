@@ -1,6 +1,7 @@
 package purity
 
 import (
+	"go/token"
 	"go/types"
 	"strings"
 
@@ -31,6 +32,12 @@ type Knowledge struct {
 	// newly created object nobody else can see). They are treated as
 	// opaque: effects limited to their arguments.
 	ReadOnlyFuncs map[string]string
+	// AssumeFalse lists package-level bool variables ("pkg.Name") known to
+	// be false whenever the program runs, by a promise the user made (for
+	// example crypto/internal/fips140.Enabled with -fips-inits). Code only
+	// reachable through a branch taken when one of them is true is not
+	// analyzed.
+	AssumeFalse map[string]string
 }
 
 // DefaultKnowledge returns the built-in knowledge base for the Go standard
@@ -122,8 +129,86 @@ func DefaultKnowledge() *Knowledge {
 			// may register it with the netpoller and sets a cleanup. None
 			// of it is observable if the *File is never used.
 			"os.NewFile": "wraps existing fd; effects confined to the new *File",
+			// os.Getwd may stat "." and $PWD, call getcwd(2), or walk up
+			// the tree opening directories read-only to find the name;
+			// its only write is to its own cache of the result.
+			"os.Getwd": "only reads the file system (and caches the result)",
 		},
+		AssumeFalse: map[string]string{},
 	}
+}
+
+// AssumeFIPSDisabled records the -fips-inits promise: the program never
+// runs in FIPS 140 mode, so crypto/internal/fips140.Enabled is always false.
+// The FIPS self-tests (CAST, PCT) and the module integrity check all return
+// early when it is.
+func (k *Knowledge) AssumeFIPSDisabled() {
+	k.AssumeFalse["crypto/internal/fips140.Enabled"] = "-fips-inits: never run with GODEBUG=fips140=on"
+}
+
+// Reachable returns the blocks of fn reachable from its entry when the
+// variables of AssumeFalse are false, or nil if that is every block.
+func (k *Knowledge) Reachable(fn *ssa.Function) map[*ssa.BasicBlock]bool {
+	if len(k.AssumeFalse) == 0 || len(fn.Blocks) == 0 {
+		return nil
+	}
+	// falseSucc returns the successor taken when b's condition is one
+	// of the variables (possibly negated), or nil.
+	falseSucc := func(b *ssa.BasicBlock) *ssa.BasicBlock {
+		if len(b.Instrs) == 0 {
+			return nil
+		}
+		ifi, ok := b.Instrs[len(b.Instrs)-1].(*ssa.If)
+		if !ok {
+			return nil
+		}
+		cond, neg := ifi.Cond, false
+		for {
+			u, ok := cond.(*ssa.UnOp)
+			if !ok || u.Op != token.NOT {
+				break
+			}
+			cond, neg = u.X, !neg
+		}
+		load, ok := cond.(*ssa.UnOp)
+		if !ok || load.Op != token.MUL {
+			return nil
+		}
+		g, ok := load.X.(*ssa.Global)
+		if !ok {
+			return nil
+		}
+		if _, ok := k.AssumeFalse[GlobalName(g)]; !ok {
+			return nil
+		}
+		if neg {
+			return b.Succs[0]
+		}
+		return b.Succs[1]
+	}
+	seen := map[*ssa.BasicBlock]bool{}
+	pruned := false
+	stack := []*ssa.BasicBlock{fn.Blocks[0]}
+	if fn.Recover != nil {
+		stack = append(stack, fn.Recover)
+	}
+	for len(stack) > 0 {
+		b := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[b] {
+			continue
+		}
+		seen[b] = true
+		succs := b.Succs
+		if s := falseSucc(b); s != nil {
+			succs, pruned = []*ssa.BasicBlock{s}, true
+		}
+		stack = append(stack, succs...)
+	}
+	if !pruned {
+		return nil
+	}
+	return seen
 }
 
 func hasPrefix(s string, ps []string) bool {

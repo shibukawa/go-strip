@@ -95,7 +95,7 @@ file, then the defaults.
 | `-no-reflect` | on | when code calls `reflect` `Method`/`MethodByName` with a non-constant argument, keeps methods only for the types that can reach that call instead of every exported method of every type |
 | `-no-runtime` | on | removes the execution tracer and the CPU profiler from the runtime when the program cannot enable them (no `runtime/trace`, no `runtime/pprof`) |
 | `-no-deps` | on | also rewrites third-party modules from the module cache. They are built from copies (`go.mod` is not changed); file names and the module information in the binary (`go version -m`, `runtime/debug.ReadBuildInfo`) stay those of a normal build |
-| `-fips-inits` | off | also removes initialization inside the FIPS 140 crypto module (its self-test registrations); only for programs never run with `GODEBUG=fips140=on` |
+| `-fips-inits` | off | also removes initialization inside the FIPS 140 crypto module (its self-test registrations); only for programs never run with `GODEBUG=fips140=on`; refused for programs built to run in FIPS mode by default (`GOFIPS140`, `godebug fips140=on`) |
 | `-plan file` | | follow and update a plan file (below) |
 | `-v` | | print every decision with its reason |
 | `-work dir` | temporary | keep the generated overlay and intermediate builds |
