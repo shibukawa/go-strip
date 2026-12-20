@@ -4,12 +4,14 @@
 set -e
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-/tmp/go-treeshake-verify}
+# Git Bash on Windows: use forward slashes (D:/a/_temp), which every tool accepts.
+command -v cygpath > /dev/null && out=$(cygpath -m "$out")
 mkdir -p "$out"
 echo "# $(go version), $(uname -sr)"
 # Portable across Linux, macOS and Windows (Git Bash): executables get the
 # platform suffix, timeouts use perl (macOS has no timeout(1)).
 exe=$(go env GOEXE)
-run30() { perl -e 'alarm shift; exec @ARGV or die "exec: $!"' 30 "$@"; }
+run30() { perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or die "exec: $!"' 30 "$@"; }
 pct() { awk -v o="$1" -v s="$2" 'BEGIN { printf "%6.2f", 100*(s-o)/o }'; }
 go build -o "$out/go-treeshake$exe" "$root/cmd/go-treeshake"
 cd "$root/testdata"

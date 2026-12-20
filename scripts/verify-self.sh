@@ -11,6 +11,8 @@
 set -e
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-/tmp/go-treeshake-verify-self}
+# Git Bash on Windows: use forward slashes (D:/a/_temp), which every tool accepts.
+command -v cygpath > /dev/null && out=$(cygpath -m "$out")
 rm -rf "$out"
 mkdir -p "$out"
 echo "# $(go version), $(uname -sr)"
