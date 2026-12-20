@@ -1,6 +1,7 @@
 package purity
 
 import (
+	"os"
 	"sort"
 	"strings"
 	"testing"
@@ -109,5 +110,41 @@ func TestAssumeFalse(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("gatedPositive: the write after the branch was lost: %s", s)
+	}
+}
+
+// TestXSys: golang.org/x/sys is ordinary Go code except for its functions
+// without a Go body, which are the ways into the OS.
+func TestXSys(t *testing.T) {
+	cfg := &packages.Config{Mode: packages.LoadAllSyntax, Env: append(os.Environ(), "GOOS=linux", "GOARCH=amd64")}
+	pkgs, err := packages.Load(cfg, "vendor/golang.org/x/sys/cpu")
+	if err != nil || packages.PrintErrors(pkgs) > 0 {
+		t.Fatal(err)
+	}
+	prog, sp := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics)
+	prog.Build()
+	an := NewAnalyzer(prog, DefaultKnowledge())
+	cpu := sp[0]
+	// init() { getAuxvFn = runtime_getAuxv } only stores a function value.
+	found := false
+	for _, m := range cpu.Members {
+		fn, ok := m.(*ssa.Function)
+		if !ok || !strings.HasPrefix(fn.Name(), "init#") {
+			continue
+		}
+		if !strings.HasSuffix(prog.Fset.Position(fn.Pos()).Filename, "runtime_auxv_go121.go") {
+			continue
+		}
+		found = true
+		if s := an.Summarize(fn); s.Unknown != "" {
+			t.Errorf("%s: unknown %q, want analyzable", fn, s.Unknown)
+		}
+	}
+	if !found {
+		t.Fatal("init in runtime_auxv_go121.go not found")
+	}
+	// cpuid is assembly: unknown.
+	if s := an.Summarize(cpu.Func("cpuid")); s.Unknown == "" {
+		t.Errorf("cpuid: want unknown, got %s", s)
 	}
 }

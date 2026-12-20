@@ -97,7 +97,10 @@ func DefaultKnowledge() *Knowledge {
 			"syscall.Syscall", "syscall.RawSyscall", "syscall.rawSyscall", "syscall.rawVforkSyscall",
 			"syscall.syscall", "syscall.rawsyscall", "syscall.SyscallN", "syscall.runtime_entersyscall",
 			"internal/runtime/syscall/", "internal/syscall/unix.syscall", "internal/syscall/windows.",
-			"golang.org/x/sys/", "vendor/golang.org/x/sys/",
+			// golang.org/x/sys enters the OS only through functions without
+			// a Go body (assembly, or go:linkname to syscall and the
+			// runtime), which BodylessModel treats as unknown; the rest of
+			// the module is ordinary Go code and is analyzed.
 			"syscall/js.", "(syscall/js.", "(*syscall/js.",
 			"syscall.fd_", "syscall.path_", "syscall.proc_", "syscall.sock_", "syscall.random_get",
 		},
