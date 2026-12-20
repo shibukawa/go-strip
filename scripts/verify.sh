@@ -8,14 +8,18 @@ mkdir -p "$out"
 go build -o "$out/go-strip" "$root/cmd/go-strip"
 cd "$root/testdata"
 status=0
-for pv in hello httpjson cli tlsdemo imagedemo fmtcases tmpl tmpldyn rpcdemo rpcmiss hello:fmt cli:fmt fmtcases:fmt cli:template tmpl:template tmpldyn:template rpcdemo:reflect rpcmiss:reflect tmpldyn:reflect hello:runtime rpcdemo:runtime cli:all rpcdemo:all; do
-	p=${pv%:*}; flags=""; tag=$p
+for pv in hello httpjson cli tlsdemo imagedemo fmtcases tmpl tmpldyn rpcdemo rpcmiss hello:fmt cli:fmt fmtcases:fmt cli:template tmpl:template tmpldyn:template rpcdemo:reflect rpcmiss:reflect tmpldyn:reflect hello:runtime rpcdemo:runtime cli:all rpcdemo:all hello:default cli:default rpcdemo:default tmpl:default; do
+	# Specializations are on by default: the plain variant turns them all
+	# off (initializer removal only); the others enable one at a time.
+	none="-no-fmt -no-template -no-reflect -no-runtime"
+	p=${pv%:*}; flags="$none"; tag=$p
 	case $pv in
-	*:fmt) flags="-fmt"; tag="$p-fmt";;
-	*:template) flags="-template"; tag="$p-template";;
-	*:reflect) flags="-reflect"; tag="$p-reflect";;
-	*:runtime) flags="-runtime"; tag="$p-runtime";;
-	*:all) flags="-fmt -template -reflect -runtime"; tag="$p-all";;
+	*:fmt) flags="-fmt -no-template -no-reflect -no-runtime"; tag="$p-fmt";;
+	*:template) flags="-no-fmt -no-reflect -no-runtime"; tag="$p-template";;
+	*:reflect) flags="-no-fmt -no-template -no-runtime"; tag="$p-reflect";;
+	*:runtime) flags="-no-fmt -no-template -no-reflect"; tag="$p-runtime";;
+	*:all) flags="-fmt"; tag="$p-all";;
+	*:default) flags=""; tag="$p-default";;
 	esac
 	go build -o "$out/$p.orig" "./$p"
 	"$out/go-strip" build $flags -o "$out/$tag.strip" -work "$out/work-$tag" -json "$out/$tag.json" "./$p" > "$out/$tag.log" 2>&1 || { echo "FAIL build $tag"; tail "$out/$tag.log"; status=1; continue; }

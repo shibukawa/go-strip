@@ -17,7 +17,7 @@
 //
 //	GOSTRIP_STD_SWEEP_PKGS    comma separated packages (default: all of `go list std`
 //	                          except internal, vendor and cmd)
-//	GOSTRIP_STD_SWEEP_FLAGS   go-strip flags (default "-reflect -template")
+//	GOSTRIP_STD_SWEEP_FLAGS   go-strip flags (default: none, i.e. go-strip's defaults)
 //	GOSTRIP_STD_SWEEP_LDFLAGS extra -ldflags for both builds, e.g. "-s -w"
 //	GOSTRIP_STD_SWEEP_JOBS    parallel packages (default NumCPU/4)
 //	GOSTRIP_STD_SWEEP_OUT     report directory (default test/stdsweep/report)
@@ -82,7 +82,7 @@ func TestStdBlankImports(t *testing.T) {
 
 	pkgs := listPackages(t)
 	ldflags := os.Getenv("GOSTRIP_STD_SWEEP_LDFLAGS")
-	flags := strings.Fields(env("GOSTRIP_STD_SWEEP_FLAGS", "-reflect -template"))
+	flags := strings.Fields(os.Getenv("GOSTRIP_STD_SWEEP_FLAGS")) // default: go-strip's defaults
 	jobs := runtime.NumCPU() / 4
 	if v := os.Getenv("GOSTRIP_STD_SWEEP_JOBS"); v != "" {
 		fmt.Sscan(v, &jobs)

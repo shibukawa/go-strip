@@ -69,7 +69,9 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
-  go-strip build   [-o out] [-work dir] [-rounds n] [-v] [-json report.json] [-exclude p1,p2] [-- go build flags] [packages]
+  go-strip build   [-o out] [-work dir] [-rounds n] [-v] [-json report.json] [-exclude p1,p2]
+                   [-no-fmt] [-no-template] [-no-reflect] [-no-runtime] [-fips-inits] [-- go build flags] [packages]
+                   fmt/template/reflect/runtime are on by default (fmt only when it drops fmt; -fmt forces it)
   go-strip analyze [same flags]            report only, no output binary
   go-strip plan    [-plan go-strip.yaml] [same flags]   write/update the plan file (no output binary)
                    build -plan go-strip.yaml follows it; set "action: keep" to opt out
@@ -95,12 +97,8 @@ func runBuild(mode string, args []string) error {
 	rounds := fs.Int("rounds", 4, "maximum analysis rounds")
 	verbose := fs.Bool("v", false, "print every decision")
 	jsonOut := fs.String("json", "", "write JSON report")
-	specTmpl := fs.Bool("template", false, "restrict text/template's reflective method lookup to names used in the program's templates")
-	specFmt := fs.Bool("fmt", false, "specialize simple fmt calls in the main module (may drop fmt/reflect entirely)")
-	reflectAuto := fs.Bool("reflect", false, "when reflection may call any exported method, keep methods only for the receiver types found by type flow analysis (plus plan reflect_extra_types)")
+	sf := addSpecFlags(fs)
 	reflectAllow := fs.String("reflect-allow", "", "file of receiver types (one per line) whose exported methods reflection may call; restricts the linker's keep-all-methods fallback")
-	fipsInits := fs.Bool("fips-inits", false, "also remove FIPS 140 module initializers (self-test registrations); only for programs never run with GODEBUG=fips140=on")
-	runtimePrune := fs.Bool("runtime", false, "remove runtime subsystems the program cannot enable (execution tracer without runtime/trace, CPU profiler without runtime/pprof)")
 	planFile := fs.String("plan", "", "plan file (YAML) listing removable initializers; entries with action: keep are not removed")
 	exclude := fs.String("exclude", "", "comma separated package paths (prefix with / suffix) never to modify")
 	fs.Parse(args)
@@ -115,23 +113,11 @@ func runBuild(mode string, args []string) error {
 		if pl, err = plan.Load(*planFile); err != nil {
 			return err
 		}
-		if pl != nil {
-			if pl.Fmt != nil && !set["fmt"] {
-				*specFmt = *pl.Fmt
-			}
-			if pl.Template != nil && !set["template"] {
-				*specTmpl = *pl.Template
-			}
-			if pl.Reflect != nil && !set["reflect"] {
-				*reflectAuto = *pl.Reflect
-			}
-			if pl.Runtime != nil && !set["runtime"] {
-				*runtimePrune = *pl.Runtime
-			}
-		} else {
+		if pl == nil {
 			pl = &plan.Plan{}
 		}
 	}
+	spec := sf.resolve(set, pl)
 	rest := fs.Args()
 	var buildArgs, pkgs []string
 	for i := 0; i < len(rest); i++ {
@@ -180,13 +166,14 @@ func runBuild(mode string, args []string) error {
 		DryRun:             mode != "build",
 		OptOut:             pl.OptOut(),
 		ReflectAllowFile:   *reflectAllow,
-		Reflect:            *reflectAuto,
-		FIPSInits:          *fipsInits,
-		RuntimePrune:       *runtimePrune,
+		Reflect:            spec.reflect,
+		FIPSInits:          spec.fips,
+		RuntimePrune:       spec.runtime,
 		ReflectExtraTypes:  pl.ReflectExtras(),
-		SpecializeFmt:      *specFmt,
-		SpecializeTemplate: *specTmpl,
-		TemplateNameCosts:  mode == "plan" && *specTmpl,
+		SpecializeFmt:      spec.fmtForce,
+		FmtAuto:            spec.fmtAuto,
+		SpecializeTemplate: spec.template,
+		TemplateNameCosts:  mode == "plan" && spec.template,
 	})
 	if err != nil {
 		return err
@@ -224,7 +211,7 @@ func runBuild(mode string, args []string) error {
 			fmt.Println("    " + n)
 		}
 	} else if len(rep.ReflectRoots) > 0 {
-		fmt.Printf("note: reflection may call any exported method because of %d function(s); the linker keeps all exported methods of types used in interfaces (try -reflect):\n", len(rep.ReflectRoots))
+		fmt.Printf("note: reflection may call any exported method because of %d function(s); the linker keeps all exported methods of types used in interfaces (enabled by default; was it turned off with -no-reflect?):\n", len(rep.ReflectRoots))
 		for _, n := range rep.ReflectRoots {
 			fmt.Println("    " + n)
 		}
@@ -239,7 +226,7 @@ func runBuild(mode string, args []string) error {
 		goos, _ := toolchain.GoEnv("GOOS")
 		goarch, _ := toolchain.GoEnv("GOARCH")
 		goroot, _ := toolchain.GoEnv("GOROOT")
-		pl.Fmt, pl.Template, pl.Reflect, pl.Runtime = specFmt, specTmpl, reflectAuto, runtimePrune
+		sf.record(set, pl)
 		pl.Merge(rep, goos+"/"+goarch, goroot)
 		if err := pl.Save(*planFile); err != nil {
 			return err
@@ -436,11 +423,7 @@ func runTest(args []string) error {
 	startupArgs := fs.String("startup-args", "", "arguments for the program in the start-up comparison")
 	work := fs.String("work", "", "work directory (default: temporary)")
 	jsonOut := fs.String("json", "", "write a JSON report")
-	specFmt := fs.Bool("fmt", false, "as for build")
-	specTmpl := fs.Bool("template", false, "as for build")
-	reflectAuto := fs.Bool("reflect", false, "as for build")
-	fipsInits := fs.Bool("fips-inits", false, "as for build")
-	runtimePrune := fs.Bool("runtime", false, "as for build")
+	sf := addSpecFlags(fs)
 	fs.Parse(args)
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -457,19 +440,8 @@ func runTest(args []string) error {
 		if pl == nil {
 			return fmt.Errorf("%s: no such plan file (create it with go-strip plan)", *planFile)
 		}
-		if pl.Fmt != nil && !set["fmt"] {
-			*specFmt = *pl.Fmt
-		}
-		if pl.Template != nil && !set["template"] {
-			*specTmpl = *pl.Template
-		}
-		if pl.Reflect != nil && !set["reflect"] {
-			*reflectAuto = *pl.Reflect
-		}
-		if pl.Runtime != nil && !set["runtime"] {
-			*runtimePrune = *pl.Runtime
-		}
 	}
+	spec := sf.resolve(set, pl)
 	if *work == "" {
 		d, err := os.MkdirTemp("", "go-strip-test-")
 		if err != nil {
@@ -483,11 +455,12 @@ func runTest(args []string) error {
 			Build:              toolchain.Config{Dir: cwd, Packages: []string{*mainPkg}},
 			WorkDir:            *work,
 			Log:                io.Discard,
-			SpecializeFmt:      *specFmt,
-			SpecializeTemplate: *specTmpl,
-			Reflect:            *reflectAuto,
-			FIPSInits:          *fipsInits,
-			RuntimePrune:       *runtimePrune,
+			SpecializeFmt:      spec.fmtForce,
+			FmtAuto:            spec.fmtAuto,
+			SpecializeTemplate: spec.template,
+			Reflect:            spec.reflect,
+			FIPSInits:          spec.fips,
+			RuntimePrune:       spec.runtime,
 			OptOut:             pl.OptOut(),
 			ReflectExtraTypes:  pl.ReflectExtras(),
 		},
@@ -564,4 +537,81 @@ func runTest(args []string) error {
 		return fmt.Errorf("%d packages with regressions", rep.Regressions())
 	}
 	return nil
+}
+
+// specFlags are the optional transformations. fmt, template, reflect and
+// runtime are on by default and can be turned off with -no-<name> (or
+// -<name>=false, or in the plan file); -fips-inits is opt-in because it
+// changes behavior under GODEBUG=fips140=on.
+type specFlags struct {
+	fmt, template, reflect, runtime, fips   *bool
+	noFmt, noTemplate, noReflect, noRuntime *bool
+}
+
+type spec struct {
+	fmtForce, fmtAuto, template, reflect, runtime, fips bool
+}
+
+func addSpecFlags(fs *flag.FlagSet) *specFlags {
+	return &specFlags{
+		fmt:        fs.Bool("fmt", true, "specialize simple fmt calls in the main module; by default only when that drops fmt entirely, -fmt forces it"),
+		template:   fs.Bool("template", true, "restrict text/template's reflective method lookup to the names used in the program's templates (when all templates are known)"),
+		reflect:    fs.Bool("reflect", true, "restrict the keep-all-methods fallback of reflection to the receiver types found by type flow analysis (plus plan reflect_extra_types)"),
+		runtime:    fs.Bool("runtime", true, "remove runtime subsystems the program cannot enable (execution tracer without runtime/trace, CPU profiler without runtime/pprof)"),
+		fips:       fs.Bool("fips-inits", false, "also remove FIPS 140 module initializers (self-test registrations); only for programs never run with GODEBUG=fips140=on"),
+		noFmt:      fs.Bool("no-fmt", false, "disable the fmt specialization"),
+		noTemplate: fs.Bool("no-template", false, "disable the text/template specialization"),
+		noReflect:  fs.Bool("no-reflect", false, "disable the reflection allowlist"),
+		noRuntime:  fs.Bool("no-runtime", false, "disable runtime pruning"),
+	}
+}
+
+// resolve applies, in order of precedence: flags given on the command line,
+// the plan file, the defaults.
+func (f *specFlags) resolve(set map[string]bool, pl *plan.Plan) spec {
+	pick := func(name string, on, off *bool, fromPlan *bool) bool {
+		switch {
+		case set["no-"+name] && *off:
+			return false
+		case set[name]:
+			return *on
+		case fromPlan != nil:
+			return *fromPlan
+		}
+		return *on // default
+	}
+	var pf, pt, pr, prt *bool
+	if pl != nil {
+		pf, pt, pr, prt = pl.Fmt, pl.Template, pl.Reflect, pl.Runtime
+	}
+	s := spec{
+		template: pick("template", f.template, f.noTemplate, pt),
+		reflect:  pick("reflect", f.reflect, f.noReflect, pr),
+		runtime:  pick("runtime", f.runtime, f.noRuntime, prt),
+		fips:     *f.fips,
+	}
+	fmtOn := pick("fmt", f.fmt, f.noFmt, pf)
+	explicit := set["fmt"] && *f.fmt || !set["fmt"] && !set["no-fmt"] && pf != nil && *pf
+	s.fmtForce = fmtOn && explicit
+	s.fmtAuto = fmtOn && !explicit
+	return s
+}
+
+// record stores explicit choices in the plan (defaults are not written, so
+// changing a default later applies to existing plans too).
+func (f *specFlags) record(set map[string]bool, pl *plan.Plan) {
+	val := func(name string, on, off *bool, cur **bool) {
+		switch {
+		case set["no-"+name] && *off:
+			v := false
+			*cur = &v
+		case set[name]:
+			v := *on
+			*cur = &v
+		}
+	}
+	val("fmt", f.fmt, f.noFmt, &pl.Fmt)
+	val("template", f.template, f.noTemplate, &pl.Template)
+	val("reflect", f.reflect, f.noReflect, &pl.Reflect)
+	val("runtime", f.runtime, f.noRuntime, &pl.Runtime)
 }

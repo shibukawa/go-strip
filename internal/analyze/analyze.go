@@ -42,6 +42,9 @@ type Options struct {
 	DryRun    bool // analyze only; do not produce the final binary
 	// SpecializeFmt rewrites simple fmt calls in the main module first.
 	SpecializeFmt bool
+	// FmtAuto applies the fmt rewrite only if it lets fmt drop out of the
+	// program entirely (otherwise the helpers only add code).
+	FmtAuto bool
 	// SpecializeTemplate restricts text/template's reflective method
 	// lookup to the names used by the program's (statically known)
 	// templates.
@@ -163,16 +166,32 @@ func Run(opt Options) (*Report, error) {
 	rep.SizeBefore = fileSize(baseline)
 
 	base := map[string][]byte{}
-	if opt.SpecializeFmt || opt.SpecializeTemplate {
+	if opt.SpecializeFmt || opt.FmtAuto || opt.SpecializeTemplate {
 		cfg := loadConfig(opt, packages.NeedName|packages.NeedFiles|packages.NeedCompiledGoFiles|packages.NeedSyntax|packages.NeedTypes|packages.NeedTypesInfo|packages.NeedModule|packages.NeedImports|packages.NeedDeps, nil)
 		pkgs, err := packages.Load(cfg, opt.Build.Packages...)
 		if err != nil {
 			return nil, err
 		}
-		if opt.SpecializeFmt {
+		if opt.SpecializeFmt || opt.FmtAuto {
 			res, err := fmtspec.Specialize(pkgs)
 			if err != nil {
 				return nil, err
+			}
+			if !opt.SpecializeFmt && !res.DropsFmt() {
+				why := "fmt would stay linked"
+				switch {
+				case res.Rewritten == 0:
+					why = "no specializable fmt call"
+				case len(res.ImportedElsewhere) > 0:
+					why = fmt.Sprintf("fmt is also imported by %s", strings.Join(firstN(res.ImportedElsewhere, 3), ", "))
+				case res.Uses != res.Rewritten:
+					why = fmt.Sprintf("%d of %d fmt references in the main module cannot be rewritten", res.Uses-res.Rewritten, res.Uses)
+				}
+				res.Overlay = nil
+				res.Rewritten = 0
+				rep.FmtSummary = "fmt specialization: not applied (" + why + "; -fmt forces it)"
+			} else {
+				rep.FmtSummary = res.Describe()
 			}
 			for p, b := range res.Overlay {
 				if filepath.Base(p) != fmtspec.HelperFile {
@@ -183,7 +202,6 @@ func Run(opt Options) (*Report, error) {
 				base[p] = b
 			}
 			rep.FmtRewritten = res.Rewritten
-			rep.FmtSummary = res.Describe()
 			logf("%s", rep.FmtSummary)
 		}
 		if opt.SpecializeTemplate {
@@ -1381,4 +1399,11 @@ func hasPrefixAnyStr(s string, ps []string) bool {
 		}
 	}
 	return false
+}
+
+func firstN(xs []string, n int) []string {
+	if len(xs) > n {
+		return append(append([]string(nil), xs[:n]...), "...")
+	}
+	return xs
 }

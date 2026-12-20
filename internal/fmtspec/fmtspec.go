@@ -29,7 +29,14 @@ import (
 type Result struct {
 	Overlay   map[string][]byte // rewritten and added files
 	Rewritten int
-	Skipped   map[string]int // reason -> count
+	// Uses counts references to package fmt in the main module (calls and
+	// anything else, e.g. fmt.Stringer); Uses == Rewritten means the main
+	// module no longer needs fmt.
+	Uses int
+	// ImportedElsewhere lists packages outside the main module that import
+	// fmt (so fmt stays linked whatever the main module does).
+	ImportedElsewhere []string
+	Skipped           map[string]int // reason -> count
 }
 
 // HelperFile is the name of the file added to each rewritten package.
@@ -40,8 +47,20 @@ func Specialize(pkgs []*packages.Package) (*Result, error) {
 	res := &Result{Overlay: map[string][]byte{}, Skipped: map[string]int{}}
 	var err error
 	packages.Visit(pkgs, nil, func(p *packages.Package) {
-		if err != nil || p.Module == nil || !p.Module.Main || p.TypesInfo == nil {
+		if p.Module == nil || !p.Module.Main {
+			if _, ok := p.Imports["fmt"]; ok && p.PkgPath != "fmt" {
+				res.ImportedElsewhere = append(res.ImportedElsewhere, p.PkgPath)
+			}
 			return
+		}
+		if err != nil || p.TypesInfo == nil {
+			return
+		}
+		for id, obj := range p.TypesInfo.Uses {
+			if obj.Pkg() != nil && obj.Pkg().Path() == "fmt" && obj.Parent() == obj.Pkg().Scope() {
+				_ = id
+				res.Uses++
+			}
 		}
 		touched := false
 		for i, f := range p.Syntax {
@@ -398,6 +417,12 @@ func (r *rewriter) specialize(call *ast.CallExpr, fn string, stmtOnly bool) (str
 	default:
 		return "string(" + chain + ")", ""
 	}
+}
+
+// DropsFmt reports whether, after the rewrite, nothing in the program needs
+// fmt any more (the condition for applying the specialization by default).
+func (r *Result) DropsFmt() bool {
+	return r.Rewritten > 0 && r.Uses == r.Rewritten && len(r.ImportedElsewhere) == 0
 }
 
 // Describe returns a short summary of skip reasons.
