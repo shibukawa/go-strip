@@ -17,9 +17,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -76,6 +76,9 @@ type Result struct {
 
 // StraceAvailable reports whether system calls can be traced.
 func StraceAvailable() bool {
+	if runtime.GOOS != "linux" {
+		return false // e.g. Git for Windows ships an unrelated strace
+	}
 	_, err := exec.LookPath("strace")
 	return err == nil
 }
@@ -102,7 +105,7 @@ func Run(bin string, args []string, trace bool, timeout time.Duration) (*Result,
 		cmd = exec.Command(bin, args...)
 	}
 	cmd.Env = append(os.Environ(), "GOTREESHAKE_INIT_MARK=1")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	SetProcessGroup(cmd)
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
@@ -115,7 +118,7 @@ func Run(bin string, args []string, trace bool, timeout time.Duration) (*Result,
 	case err := <-done:
 		r.Exit = exitCode(err)
 	case <-ctx.Done():
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		killProcessGroup(cmd)
 		<-done
 		r.Exit = -1
 	}

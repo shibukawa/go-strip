@@ -19,7 +19,7 @@ go build ──▶ │ -toolexec で cmd/link をパッチ版に差し替え    
                                    │
    3. 初期化単位ごと（var の初期化式 1 つ / func init 1 つ）に SSA 上で副作用解析
       ・書き込むグローバルがすべて dead var（または無害と分かっているもの）
-      ・システムコール、goroutine、チャネル、解決できない動的呼び出しがない
+      ・システムコール、自分で作っていないチャネルの操作、解決できない動的呼び出しがない
       ・書き込む変数を、残す側の初期化コードが読んでいない（不動点で反復）
                                    │
    4. -overlay でソースを書き換え: `var X = expr` → `var X T`、`func init(){...}` → 空
@@ -49,6 +49,15 @@ GOROOT のソースから `go build -overlay` でビルドするため、ツー�
 * **決定論**（`internal/purity/effects.go`）: SSA 上のフロー非依存・フィールド非依存の points-to 風
   効果解析です。関数ごとに「書き込む / 読むグローバル」「書き込む引数」「呼び出す関数値引数」を要約し、
   クロージャや `sync.Once.Do(f)` の f のような高階呼び出し、interface 呼び出し（実行時型に限った CHA）も扱います。
+  さらに次も解決します。
+  * functional options（`New(opts ...Option)` が各 `opt` を呼ぶ）: 呼び出し側の可変長引数から解決。`WithN(1)` のように
+    ファクトリが作るオプションも含む
+  * イテレータ（`for x := range seq(t)`）: `seq` が返すクロージャを、その呼び出しの引数で解析する
+  * 非公開フィールドに入った関数（`l.resolve()`）: 実行されうるコード（バイナリにある関数と、そこから参照されるもの）が
+    そのフィールドに格納する値を呼び出し先とする。リフレクションは非公開フィールドを書き換えられない
+  * goroutine とチャネル: `go f()` は呼び出しと同じ効果。送信・受信・close はチャネルを変えるので、単位自身が作った
+    チャネル（または未使用の状態）に対してだけ許す。受信した値はどこを指してもよいものとして扱う
+  * ポインタを持てない値は何も指さない（`(float64, error)` から取り出した `float64` は error の指す先を指さない）
 * **知識ベース**（`internal/purity/knowledge.go`）:
   * 無害なグローバル: `sync` のプール、`fmt.ppFree`、reflect / godebug / unique のキャッシュ、runtime の内部状態
   * 本体を解析しない関数: runtime、atomic、reflect、Mutex など
@@ -216,6 +225,28 @@ cli では 898KB（18%）がこのせいでした。
 考慮しない（そのため上の安全網を用意している）。`reflect.Type.Methods()` などのイテレータは、呼び出し箇所の受け手に
 帰属させる。
 
+## サードパーティのモジュール
+
+go コマンドは `GOMODCACHE` 内のファイルの overlay を許しません。そこで go-treeshake は解析の前にビルドに含まれるパッケージ
+（`go-treeshake test` ではテストするパッケージの分も）を列挙し、module cache から来るものを
+`<ユーザーキャッシュ>/go-treeshake/mods/<module>@<version>/` にコピーします（モジュールのバージョンは不変なので、全実行で共有）。
+バージョン指定の `replace` を足した別の `go.mod`（`-modfile`。手元の `go.mod`・`go.sum` は変更しない）でビルドをコピーに
+向けると、コピーは自分のコードと同じように書き換えられます。そのうえで `-toolexec` のシムがコピーの痕跡を消します。
+
+* コンパイラとアセンブラの `-trimpath` の書き換えで、ファイル名を module cache のもの（`-trimpath` 時は `module@version`）に
+  戻す。panic、`runtime.Caller`、DWARF には通常と同じパスが出る
+* リンカに渡るモジュール情報（importcfg の `modinfo`）を元に戻す。各依存は replace なしで、バージョンと `go.sum` の
+  チェックサム付きで記録される
+
+このため `go version -m` と `runtime/debug.ReadBuildInfo` の内容は通常のビルドと完全に同じです（`scripts/verify-deps.sh` で
+プログラムの出力と合わせて確認）。ビルドキャッシュのツール ID には go-treeshake 実行ファイルのハッシュを含め、通常のビルドの
+オブジェクトと混ざらないようにしています。ワークスペース、明示的な `-mod`/`-modfile`、vendor の場合は何もしません。
+`-no-deps` で無効にできます。
+
+リンカはシンボル名の中のパッケージパスをエスケープします（`gopkg.in/yaml.v3` は `gopkg.in/yaml%2ev3`）。グラフを読むときに
+これを戻すようにしました。以前はこうしたパッケージの変数がバイナリに無いように見え、使われているのに削除されることがありました
+（go-treeshake 自身に `go-treeshake test` をかけて発見。プランファイルの書き出しに yaml.v3 を使っているため）。
+
 ## プランファイル（オプトアウト）
 
 全自動に任せたくない場合のために、削除候補をすべて YAML に書き出し、項目ごとに止められるようにしました。
@@ -281,7 +312,7 @@ not_removable:                # 毎回再生成。残した理由の説明
   * panic する初期化子を消すと、panic しなくなる（壊れたプログラムが起動するようになるだけですが、振る舞いは変わります）
   * unsafe でアドレスを計算して読むコード
 * 次のものには触りません: runtime、`internal/runtime/*`、cgo で処理されたファイル、FIPS 140 モジュール（`-fips-inits` で許可）、
-  module cache にある依存パッケージ（Go が overlay を許さないため。vendor すれば対象になる）。
+  `-no-deps` のときの module cache にある依存パッケージ（Go が overlay を許さないため。vendor すれば対象になる）。
   `-exclude` で除外を追加できます。
 * 最終成果物は通常は標準のツールチェーンで作りますが、リフレクションの許可リストを使うとき（`-reflect-allow` を含む）だけ最終リンクに
   パッチ版リンカを使います（GOROOT のソースから作る、許可リストの判定が 1 か所増えただけのもの）。

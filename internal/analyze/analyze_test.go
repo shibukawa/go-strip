@@ -35,12 +35,12 @@ func TestEndToEnd(t *testing.T) {
 		t.Skip("slow")
 	}
 	dir := t.TempDir()
-	tool := filepath.Join(dir, "go-treeshake")
+	tool := filepath.Join(dir, "go-treeshake"+exeSuffix)
 	if b, err := exec.Command("go", "build", "-o", tool, "../../cmd/go-treeshake").CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, b)
 	}
 	td, _ := filepath.Abs("../../testdata")
-	out := filepath.Join(dir, "hello")
+	out := filepath.Join(dir, "hello"+exeSuffix)
 	cmd := exec.Command(tool, "build", "-fmt", "-o", out, "-work", filepath.Join(dir, "work"), "./hello")
 	cmd.Dir = td
 	if b, err := cmd.CombinedOutput(); err != nil {
@@ -50,7 +50,7 @@ func TestEndToEnd(t *testing.T) {
 	if err != nil || string(b) != "hello, world 42\n" {
 		t.Fatalf("output %q, %v", b, err)
 	}
-	orig := filepath.Join(dir, "orig")
+	orig := filepath.Join(dir, "orig"+exeSuffix)
 	if err := toolchain.Build(toolchain.Config{Dir: td, Packages: []string{"./hello"}}, orig, ""); err != nil {
 		t.Fatal(err)
 	}

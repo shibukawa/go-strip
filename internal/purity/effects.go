@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/ssa/ssautil"
 )
 
 type objKind uint8
@@ -173,6 +174,14 @@ type Analyzer struct {
 	unstable  bool
 	impls     map[string][]*ssa.Function
 	runtimeTs []types.Type
+
+	// MayRun, if set, reports whether a function can run in the program
+	// (it is in the binary or reachable from code that is). Stores in
+	// functions that cannot run are ignored when resolving calls of
+	// function-valued fields.
+	MayRun      func(*ssa.Function) bool
+	fieldFuncs  map[*types.Var][]ssa.Value
+	fieldsBuilt bool
 }
 
 // NewAnalyzer creates an analyzer for prog.
@@ -397,6 +406,11 @@ func (fa *funcAnalysis) reach(s locset) locset {
 }
 
 func (fa *funcAnalysis) flow(dst ssa.Value, src locset) {
+	if !mayCarryAddress(dst.Type()) {
+		// A float extracted from (float64, error) does not point to
+		// what the error does.
+		return
+	}
 	if fa.loc(dst).addAll(src) {
 		fa.changed = true
 	}
@@ -546,7 +560,7 @@ func (fa *funcAnalysis) instr(instr ssa.Instruction) {
 		case "*":
 			fa.flow(in, fa.load(fa.loc(in.X)))
 		case "<-":
-			fa.unknown("channel receive")
+			fa.chanOp(fa.loc(in.X), nil, in)
 		}
 	case *ssa.FieldAddr:
 		fa.flow(in, fa.fieldOf(fa.loc(in.X), in.Field))
@@ -602,11 +616,21 @@ func (fa *funcAnalysis) instr(instr ssa.Instruction) {
 	case *ssa.Defer:
 		fa.call(in.Common(), nil)
 	case *ssa.Go:
-		fa.unknown("go statement")
+		// The goroutine's effects are those of a call; whether it runs
+		// before or after the unit returns does not matter when the
+		// whole unit is removed.
+		fa.call(in.Common(), nil)
 	case *ssa.Send:
-		fa.unknown("channel send")
+		fa.chanOp(fa.loc(in.Chan), fa.loc(in.X), nil)
 	case *ssa.Select:
-		fa.unknown("select")
+		for _, st := range in.States {
+			var sent locset
+			if st.Dir == types.SendOnly {
+				sent = fa.loc(st.Send)
+			}
+			fa.chanOp(fa.loc(st.Chan), sent, nil)
+		}
+		fa.receivedValue(in)
 	case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap, *ssa.MakeChan:
 		fa.loc(in.(ssa.Value))
 	case *ssa.Panic, *ssa.Return, *ssa.If, *ssa.Jump, *ssa.RunDefers, *ssa.DebugRef, *ssa.BinOp:
@@ -679,6 +703,17 @@ func (fa *funcAnalysis) call(c *ssa.CallCommon, result ssa.Value) {
 				return
 			}
 		}
+		// Calling an element of a slice parameter, e.g. functional
+		// options: func New(opts ...Option) { for _, o := range opts { o(x) } }.
+		// Resolved at the caller like a called parameter.
+		if i, ok := paramSliceElem(fa.fn, v); ok {
+			fa.s.CallsParam[i] = true
+			fa.dynamicResult(args, result)
+			return
+		}
+		if fa.callField(v.X, c, args, result) {
+			return
+		}
 		// Calling a function value loaded from a local variable, e.g. a
 		// recursive closure: var f func(); f = func() { ... f() ... }.
 		if fns, ok := localFuncValues(v); ok {
@@ -693,9 +728,143 @@ func (fa *funcAnalysis) call(c *ssa.CallCommon, result ssa.Value) {
 			return
 		}
 		fa.unknown("dynamic call of %s", c.Value)
+	case *ssa.Field:
+		if fa.callField(v, c, args, result) {
+			return
+		}
+		fa.unknown("dynamic call of %s", c.Value)
+	case *ssa.Call:
+		if fa.callFactoryResult(v, c, args, result) {
+			return
+		}
+		fa.unknown("dynamic call of %s", c.Value)
 	default:
 		fa.unknown("dynamic call of %s", c.Value)
 	}
+}
+
+// callField resolves a call of a function stored in an unexported struct
+// field (x.f() with f func()): the callees are the functions stored into that
+// field anywhere in the program by code that can run. Unexported fields cannot
+// be set through reflection. It returns false when the call is not of that
+// form or a stored value is not a known function.
+func (fa *funcAnalysis) callField(v ssa.Value, c *ssa.CallCommon, args []locset, result ssa.Value) bool {
+	f := fieldVar(v)
+	if f == nil || f.Exported() {
+		return false
+	}
+	vals, ok := fa.a.fieldStores(f)
+	if !ok {
+		return false
+	}
+	var callees []*ssa.Function
+	for _, sv := range vals {
+		switch sv := sv.(type) {
+		case *ssa.Function:
+			callees = append(callees, sv)
+		case *ssa.MakeClosure:
+			// The closure was created elsewhere: allowed when it does
+			// not touch what it captured.
+			fn := sv.Fn.(*ssa.Function)
+			s := fa.a.summarize(fn)
+			if s.Unknown != "" {
+				fa.unknown("calls %s (stored in field %s): %s", fn, f.Name(), s.Unknown)
+				return true
+			}
+			for _, bs := range [][]bool{s.WritesFreeVar, s.CallsFreeVar, s.RetFreeVar} {
+				for _, b := range bs {
+					if b {
+						return false
+					}
+				}
+			}
+			callees = append(callees, fn)
+		case *ssa.Const:
+			if !sv.IsNil() {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	for _, fn := range callees {
+		fa.applyCallee(fn, nil, c, args, result)
+	}
+	return true
+}
+
+// fieldVar returns the struct field a function value is loaded from:
+// *(&x.f) or x.f.
+func fieldVar(v ssa.Value) *types.Var {
+	var st types.Type
+	var idx int
+	switch v := v.(type) {
+	case *ssa.FieldAddr:
+		p, ok := v.X.Type().Underlying().(*types.Pointer)
+		if !ok {
+			return nil
+		}
+		st, idx = p.Elem(), v.Field
+	case *ssa.Field:
+		st, idx = v.X.Type(), v.Field
+	default:
+		return nil
+	}
+	s, ok := st.Underlying().(*types.Struct)
+	if !ok || idx >= s.NumFields() {
+		return nil
+	}
+	return s.Field(idx).Origin()
+}
+
+// fieldStores returns the values stored into field f by functions that may
+// run. The second result is false if f's address escapes (it could be
+// written through a pointer the index does not see).
+func (a *Analyzer) fieldStores(f *types.Var) ([]ssa.Value, bool) {
+	if !a.fieldsBuilt {
+		a.fieldsBuilt = true
+		a.fieldFuncs = map[*types.Var][]ssa.Value{}
+		for fn := range ssautil.AllFunctions(a.Prog) {
+			if a.MayRun != nil && !a.MayRun(fn) {
+				continue
+			}
+			for _, b := range fn.Blocks {
+				for _, instr := range b.Instrs {
+					fa, ok := instr.(*ssa.FieldAddr)
+					if !ok {
+						continue
+					}
+					fv := fieldVar(fa)
+					if fv == nil {
+						continue
+					}
+					if _, isFunc := fv.Type().Underlying().(*types.Signature); !isFunc {
+						continue
+					}
+					for _, ref := range *fa.Referrers() {
+						switch r := ref.(type) {
+						case *ssa.Store:
+							if r.Addr == fa {
+								a.fieldFuncs[fv] = append(a.fieldFuncs[fv], r.Val)
+							} else {
+								a.fieldFuncs[fv] = append(a.fieldFuncs[fv], nil) // address stored
+							}
+						case *ssa.UnOp, *ssa.DebugRef:
+						default:
+							a.fieldFuncs[fv] = append(a.fieldFuncs[fv], nil) // address escapes
+						}
+					}
+				}
+			}
+		}
+	}
+	vals := a.fieldFuncs[f]
+	for _, v := range vals {
+		if v == nil {
+			return nil, false
+		}
+	}
+	return vals, true
 }
 
 // localFuncValues resolves *p where p is a local variable cell (an Alloc,
@@ -977,6 +1146,28 @@ func (fa *funcAnalysis) invokeValue(v ssa.Value, argsReach locset) {
 			return
 		}
 		fa.unknown("calls const func value")
+	case *ssa.ChangeType:
+		fa.invokeValue(fv.X, argsReach)
+	case *ssa.Call:
+		closures, ok := factoryClosures(fv)
+		if !ok {
+			fa.unknown("callee invokes untracked function value %s", v)
+			return
+		}
+		for _, mc := range closures {
+			fa.applyIndirect(mc.Fn.(*ssa.Function), mc, argsReach)
+		}
+	case *ssa.Slice:
+		// Variadic arguments: a slice of a local array whose elements
+		// are stored right before the call.
+		elems, ok := arrayElems(fv)
+		if !ok {
+			fa.unknown("callee invokes elements of untracked slice %s", v)
+			return
+		}
+		for _, e := range elems {
+			fa.invokeValue(e, argsReach)
+		}
 	default:
 		fa.unknown("callee invokes untracked function value %s", v)
 	}
@@ -1037,7 +1228,7 @@ func (fa *funcAnalysis) builtin(b *ssa.Builtin, c *ssa.CallCommon, args []locset
 	case "delete", "clear":
 		fa.write(args[0], b.Name())
 	case "close":
-		fa.unknown("close")
+		fa.write(args[0], "close")
 	case "print", "println":
 		fa.unknown("print to stderr")
 	case "recover":
@@ -1086,4 +1277,218 @@ func (a *Analyzer) Implementations(c *ssa.CallCommon) []*ssa.Function {
 	}
 	a.impls[key] = fns
 	return fns
+}
+
+// mayCarryAddress reports whether a value of type t can hold an address:
+// a pointer-like value, or a uintptr (unsafe pointer arithmetic).
+func mayCarryAddress(t types.Type) bool {
+	if b, ok := t.Underlying().(*types.Basic); ok && b.Kind() == types.Uintptr {
+		return true
+	}
+	return hasPointers(t)
+}
+
+// paramSliceElem reports whether load is *p[i] of a slice parameter p that
+// the function only reads elements of; it returns the parameter index.
+func paramSliceElem(fn *ssa.Function, load *ssa.UnOp) (int, bool) {
+	if load.Op.String() != "*" {
+		return 0, false
+	}
+	ia, ok := load.X.(*ssa.IndexAddr)
+	if !ok {
+		return 0, false
+	}
+	p, ok := ia.X.(*ssa.Parameter)
+	if !ok {
+		return 0, false
+	}
+	if _, ok := p.Type().Underlying().(*types.Slice); !ok {
+		return 0, false
+	}
+	for _, ref := range *p.Referrers() {
+		switch r := ref.(type) {
+		case *ssa.IndexAddr:
+			for _, rr := range *r.Referrers() {
+				if u, ok := rr.(*ssa.UnOp); !ok || u.Op.String() != "*" {
+					if _, ok := rr.(*ssa.DebugRef); !ok {
+						return 0, false // element stored or its address taken
+					}
+				}
+			}
+		case *ssa.Call:
+			// len(p) and the like; passing p on lets the callee store.
+			if b, ok := r.Call.Value.(*ssa.Builtin); !ok || b.Name() != "len" {
+				return 0, false
+			}
+		case *ssa.DebugRef:
+		default:
+			return 0, false
+		}
+	}
+	for i, q := range fn.Params {
+		if q == p {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// arrayElems returns the values stored into the elements of the local array
+// a slice expression is taken of (how variadic arguments are passed).
+func arrayElems(s *ssa.Slice) ([]ssa.Value, bool) {
+	arr, ok := s.X.(*ssa.Alloc)
+	if !ok {
+		return nil, false
+	}
+	// The slice must only be passed to the one call (nobody else may
+	// store into it).
+	uses := 0
+	for _, ref := range *s.Referrers() {
+		if _, ok := ref.(*ssa.DebugRef); !ok {
+			uses++
+		}
+	}
+	if uses != 1 {
+		return nil, false
+	}
+	var out []ssa.Value
+	for _, ref := range *arr.Referrers() {
+		switch r := ref.(type) {
+		case *ssa.IndexAddr:
+			for _, rr := range *r.Referrers() {
+				switch st := rr.(type) {
+				case *ssa.Store:
+					if st.Addr != r {
+						return nil, false
+					}
+					out = append(out, st.Val)
+				case *ssa.DebugRef:
+				default:
+					return nil, false
+				}
+			}
+		case *ssa.DebugRef:
+		case *ssa.Slice:
+			if r != s {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// chanOp accounts for a send (sent != nil) or a receive (recv != nil) on a
+// channel. Both change the channel's state, so they are writes: allowed on
+// channels created by the unit (or dead state), observable otherwise.
+func (fa *funcAnalysis) chanOp(ch locset, sent locset, recv ssa.Value) {
+	fa.write(ch, "channel operation")
+	if sent != nil {
+		fa.storeInto(ch, sent)
+	}
+	if recv != nil {
+		fa.receivedValue(recv)
+	}
+}
+
+// receivedValue makes a received value conservative: another goroutine may
+// have sent anything, so pointers in it are unknown.
+func (fa *funcAnalysis) receivedValue(v ssa.Value) {
+	if mayCarryAddress(v.Type()) {
+		fa.flow(v, locset{unknownObj: {}})
+	}
+}
+
+// callFactoryResult resolves calling the result of a static call whose
+// callee only returns closures over its own parameters, such as iterators:
+// for x := range seq(t) { ... } calls seq(t)(yield). The closure's free
+// variables are then the arguments of the factory call. (The factory call
+// itself was analyzed where it happened.)
+func (fa *funcAnalysis) callFactoryResult(fc *ssa.Call, c *ssa.CallCommon, args []locset, result ssa.Value) bool {
+	closures, ok := factoryClosures(fc)
+	if !ok {
+		return false
+	}
+	for _, mc := range closures {
+		fa.applyCallee(mc.Fn.(*ssa.Function), mc, c, args, result)
+	}
+	return true
+}
+
+// factoryClosures returns the closures a call of a factory function can
+// return, rebound to the arguments of that call.
+func factoryClosures(fc *ssa.Call) ([]*ssa.MakeClosure, bool) {
+	f := fc.Call.StaticCallee()
+	if f == nil || f.Blocks == nil || fc.Call.IsInvoke() {
+		return nil, false
+	}
+	var out []*ssa.MakeClosure
+	for _, b := range f.Blocks {
+		if len(b.Instrs) == 0 {
+			continue
+		}
+		ret, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return)
+		if !ok {
+			continue
+		}
+		if len(ret.Results) != 1 {
+			return nil, false
+		}
+		rv := ret.Results[0]
+		if ct, ok := rv.(*ssa.ChangeType); ok {
+			rv = ct.X // func literal converted to iter.Seq and the like
+		}
+		mc, ok := rv.(*ssa.MakeClosure)
+		if !ok {
+			return nil, false
+		}
+		bound := &ssa.MakeClosure{Fn: mc.Fn}
+		for _, b := range mc.Bindings {
+			p, ok := b.(*ssa.Parameter)
+			if !ok {
+				p, ok = boxedParam(b)
+			}
+			if !ok {
+				return nil, false // captures the factory's own state
+			}
+			idx := -1
+			for i, q := range f.Params {
+				if q == p {
+					idx = i
+				}
+			}
+			if idx < 0 || idx >= len(fc.Call.Args) {
+				return nil, false
+			}
+			bound.Bindings = append(bound.Bindings, fc.Call.Args[idx])
+		}
+		out = append(out, bound)
+	}
+	return out, len(out) > 0
+}
+
+// boxedParam recognizes the cell of a captured parameter, new(T) with the
+// parameter stored once: effects through the cell are effects on what the
+// parameter points to (the cell itself is fresh).
+func boxedParam(v ssa.Value) (*ssa.Parameter, bool) {
+	a, ok := v.(*ssa.Alloc)
+	if !ok || !a.Heap {
+		return nil, false
+	}
+	var p *ssa.Parameter
+	for _, ref := range *a.Referrers() {
+		switch r := ref.(type) {
+		case *ssa.Store:
+			q, ok := r.Val.(*ssa.Parameter)
+			if r.Addr != a || !ok || p != nil {
+				return nil, false
+			}
+			p = q
+		case *ssa.MakeClosure, *ssa.DebugRef:
+		default:
+			return nil, false
+		}
+	}
+	return p, p != nil
 }

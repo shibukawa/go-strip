@@ -35,6 +35,7 @@ import (
 	"go/types"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
@@ -98,8 +99,15 @@ type Analyzer struct {
 	subCache map[ssa.Value]*prov
 	// recording collects sources of edges added during propagation so
 	// their existing types can be re-sent.
-	recording   bool
-	recorded    []int
+	recording bool
+	recorded  []recordedEdge
+	// Budget limits the number of (node, type) facts the flow may derive
+	// (0: DefaultBudget). Huge programs where interface values carry
+	// thousands of types would otherwise need tens of GB; the caller then
+	// does without the allowlist (stock linker behavior).
+	Budget      int
+	facts       int
+	exceeded    bool
 	labels      map[int]string // debugging (GOTREESHAKE_REFLFLOW_EXPLAIN)
 	reportedEsc map[int]bool
 }
@@ -108,6 +116,15 @@ type node struct {
 	types   map[int]bool
 	out     []int
 	closure []int // targets receiving the structural closure of this node
+	outSet  map[int]bool
+	closSet map[int]bool
+}
+
+// recordedEdge is an edge (or invoke site) added while propagating; the
+// types already at its source are sent along it once.
+type recordedEdge struct {
+	from, to int
+	kind     byte // 'o' flow edge, 'c' closure edge, 'i' invoke site
 }
 
 // New creates an analyzer for prog (which must be built).
@@ -169,18 +186,35 @@ func (a *Analyzer) val(v ssa.Value) int {
 }
 
 func (a *Analyzer) edge(from, to int) {
-	if from != to {
-		a.nodes[from].out = append(a.nodes[from].out, to)
-		if a.recording {
-			a.recorded = append(a.recorded, from)
-		}
+	if from == to {
+		return
+	}
+	n := a.nodes[from]
+	if n.outSet == nil {
+		n.outSet = map[int]bool{}
+	}
+	if n.outSet[to] {
+		return
+	}
+	n.outSet[to] = true
+	n.out = append(n.out, to)
+	if a.recording {
+		a.recorded = append(a.recorded, recordedEdge{from, to, 'o'})
 	}
 }
 
 func (a *Analyzer) closureEdge(from, to int) {
-	a.nodes[from].closure = append(a.nodes[from].closure, to)
+	n := a.nodes[from]
+	if n.closSet == nil {
+		n.closSet = map[int]bool{}
+	}
+	if n.closSet[to] {
+		return
+	}
+	n.closSet[to] = true
+	n.closure = append(n.closure, to)
 	if a.recording {
-		a.recorded = append(a.recorded, from)
+		a.recorded = append(a.recorded, recordedEdge{from, to, 'c'})
 	}
 }
 
@@ -298,7 +332,7 @@ func (a *Analyzer) Run(inBinary func(*ssa.Function) bool) {
 		a.function(fn)
 	}
 	a.propagate()
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 20 && !a.exceeded; i++ {
 		f := a.reflectReachableFields()
 		s := a.linkSetters()
 		if !f && !s {
@@ -307,6 +341,19 @@ func (a *Analyzer) Run(inBinary func(*ssa.Function) bool) {
 		a.propagate()
 	}
 }
+
+// DefaultBudget is the default limit of derived facts (about 2 GB of
+// memory); GOTREESHAKE_REFLFLOW_BUDGET overrides it.
+var DefaultBudget = func() int {
+	if v, err := strconv.Atoi(os.Getenv("GOTREESHAKE_REFLFLOW_BUDGET")); err == nil && v > 0 {
+		return v
+	}
+	return 30_000_000
+}()
+
+// Exceeded reports whether Run stopped because of the budget; its results
+// are then incomplete and must not be used.
+func (a *Analyzer) Exceeded() bool { return a.exceeded }
 
 func allFunctions(prog *ssa.Program) []*ssa.Function {
 	var out []*ssa.Function
@@ -827,6 +874,9 @@ func (a *Analyzer) call(caller *ssa.Function, c *ssa.CallCommon, res ssa.Value) 
 		site := &invokeSite{method: c.Method, args: args, res: res, done: map[*ssa.Function]bool{}}
 		rn := a.val(c.Value)
 		a.invokes[rn] = append(a.invokes[rn], site)
+		if a.recording {
+			a.recorded = append(a.recorded, recordedEdge{rn, rn, 'i'})
+		}
 		return
 	} else {
 		args = c.Args
@@ -1097,15 +1147,24 @@ func (a *Analyzer) propagate() {
 			push(i, all(i))
 		}
 	}
+	budget := a.Budget
+	if budget == 0 {
+		budget = DefaultBudget
+	}
 	add := func(to, t int) {
 		dst := a.nodes[to]
 		if dst.types[t] {
 			return
 		}
+		a.facts++
+		if a.facts > budget {
+			a.exceeded = true
+			return
+		}
 		dst.types[t] = true
 		push(to, []int{t})
 	}
-	for len(work) > 0 {
+	for len(work) > 0 && !a.exceeded {
 		n := work[len(work)-1]
 		work = work[:len(work)-1]
 		in[n] = false
@@ -1137,10 +1196,27 @@ func (a *Analyzer) propagate() {
 				a.applyCall(callee, site.args, site.res)
 				a.recording = false
 				grow()
-				// Re-send the sources of the new edges, and seeds of
-				// nodes created for a newly analyzed callee.
-				for _, src := range a.recorded {
-					push(src, all(src))
+				// Send what the sources of the new edges already
+				// hold along those edges only, and seeds of nodes
+				// created for a newly analyzed callee.
+				recorded := append([]recordedEdge(nil), a.recorded...)
+				for _, e := range recorded {
+					switch e.kind {
+					case 'o':
+						for t := range a.nodes[e.from].types {
+							add(e.to, t)
+						}
+					case 'c':
+						for t := range a.nodes[e.from].types {
+							for _, ct := range a.closureOf(t) {
+								add(e.to, ct)
+							}
+						}
+					case 'i':
+						// A new invoke site on an existing node:
+						// its receiver types must reach it.
+						push(e.from, all(e.from))
+					}
 				}
 				for id := before; id < len(a.nodes); id++ {
 					if len(a.nodes[id].types) > 0 {

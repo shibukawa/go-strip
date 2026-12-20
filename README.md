@@ -94,6 +94,7 @@ file, then the defaults.
 | `-no-template` | on | when all `text/template` / `html/template` templates are known at build time, the linker keeps only the methods the templates can call |
 | `-no-reflect` | on | when code calls `reflect` `Method`/`MethodByName` with a non-constant argument, keeps methods only for the types that can reach that call instead of every exported method of every type |
 | `-no-runtime` | on | removes the execution tracer and the CPU profiler from the runtime when the program cannot enable them (no `runtime/trace`, no `runtime/pprof`) |
+| `-no-deps` | on | also rewrites third-party modules from the module cache. They are built from copies (`go.mod` is not changed); file names and the module information in the binary (`go version -m`, `runtime/debug.ReadBuildInfo`) stay those of a normal build |
 | `-fips-inits` | off | also removes initialization inside the FIPS 140 crypto module (its self-test registrations); only for programs never run with `GODEBUG=fips140=on` |
 | `-plan file` | | follow and update a plan file (below) |
 | `-v` | | print every decision with its reason |
@@ -239,8 +240,11 @@ How each of these is decided is described in [docs/design.md](docs/design.md).
 
 ## Limitations
 
-* Third-party modules in the module cache are not rewritten, because the go command refuses overlays
-  of `GOMODCACHE` files; their initialization is kept. Vendored modules (`go mod vendor`) are rewritten.
+* The go command refuses overlays of files in the module cache, so go-treeshake builds the third-party
+  packages it may rewrite from copies (in the user cache directory, `go-treeshake/mods`) through a
+  separate `go.mod` with `replace` directives (`-modfile`), and maps file names and module information
+  back to those of a normal build. This is skipped with `-no-deps`, in workspaces (`go.work`) and when
+  you pass `-mod`/`-modfile` yourself; vendored modules are rewritten directly.
 * The runtime, `internal/runtime/*`, files processed by cgo and (unless `-fips-inits`) the FIPS 140
   module are never modified.
 * Removing an initializer that would panic (for example `regexp.MustCompile` on an invalid constant)
@@ -248,8 +252,10 @@ How each of these is decided is described in [docs/design.md](docs/design.md).
   them when the initializer is deterministic.
 * The reflection allowlist combines static analysis with run-time safety nets; see
   [docs/design.md](docs/design.md#reflection-allowlist--reflect).
-* Run-time behavior is verified on Linux (ELF) and WebAssembly (Node.js); Windows (PE) and macOS
-  (Mach-O) builds have been checked for size only so far.
+* Run-time behavior is verified on Linux (ELF), WebAssembly (Node.js), and, in CI
+  (`.github/workflows/verify.yml`), Windows (PE) and macOS (Mach-O).
+* For very large programs the reflection type flow analysis may exceed its budget
+  (`GOTREESHAKE_REFLFLOW_BUDGET`); the reflection allowlist is then not applied (the rest is).
 * Verified with Go 1.27.5 and Go 1.28rc1 (developed with Go 1.27.1). go-treeshake patches the linker and a few runtime and standard
   library files from your GOROOT at exact text anchors, and stops with an error if they changed.
 

@@ -38,6 +38,12 @@ func main() {
 		usage()
 	}
 	var err error
+	if os.Args[1] != "toolexec" {
+		if err := toolchain.RedirectModCache(); err != nil {
+			fmt.Fprintln(os.Stderr, "go-treeshake:", err)
+			os.Exit(1)
+		}
+	}
 	switch os.Args[1] {
 	case "toolexec":
 		err = toolchain.Toolexec(os.Args[2:])
@@ -70,7 +76,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   go-treeshake build   [-o out] [-work dir] [-rounds n] [-v] [-json report.json] [-exclude p1,p2]
-                   [-no-fmt] [-no-template] [-no-reflect] [-no-runtime] [-fips-inits] [go build flags] [packages]
+                   [-no-fmt] [-no-template] [-no-reflect] [-no-runtime] [-no-deps] [-fips-inits] [go build flags] [packages]
                    a drop-in replacement for go build: other flags (-ldflags, -tags, -trimpath, ...) go to go build
                    fmt/template/reflect/runtime are on by default (fmt only when it drops fmt; -fmt forces it)
   go-treeshake analyze [same flags]            report only, no output binary
@@ -148,8 +154,8 @@ func runBuild(mode string, args []string) error {
 	}
 	if mode == "build" && *out == "" {
 		*out = filepath.Base(mustAbs(pkgs[0]))
-		if os.Getenv("GOOS") == "windows" {
-			*out += ".exe"
+		if sfx := toolchain.ExeSuffix(); sfx != "" {
+			*out += sfx // GOOS=windows, also when it is the host
 		} else if os.Getenv("GOARCH") == "wasm" {
 			*out += ".wasm"
 		}
@@ -173,6 +179,7 @@ func runBuild(mode string, args []string) error {
 		Reflect:            spec.reflect,
 		FIPSInits:          spec.fips,
 		RuntimePrune:       spec.runtime,
+		Deps:               spec.deps,
 		ReflectExtraTypes:  pl.ReflectExtras(),
 		SpecializeFmt:      spec.fmtForce,
 		FmtAuto:            spec.fmtAuto,
@@ -357,7 +364,7 @@ func runReflectTrace(args []string) error {
 	}
 	bin := *keep
 	if bin == "" {
-		bin = filepath.Join(dir, "traced")
+		bin = filepath.Join(dir, "traced"+toolchain.ExeSuffix())
 	}
 	cwd, _ := os.Getwd()
 	if err := toolchain.Build(toolchain.Config{Dir: cwd, Packages: pkgs, BuildArgs: buildArgs, Overlay: ovPath}, bin, ""); err != nil {
@@ -465,6 +472,7 @@ func runTest(args []string) error {
 			Reflect:            spec.reflect,
 			FIPSInits:          spec.fips,
 			RuntimePrune:       spec.runtime,
+			Deps:               spec.deps,
 			OptOut:             pl.OptOut(),
 			ReflectExtraTypes:  pl.ReflectExtras(),
 		},
@@ -503,6 +511,9 @@ func runTest(args []string) error {
 	}
 	if rep.StartupChecked {
 		fmt.Printf("start-up: original initialized=%v, stripped initialized=%v\n", rep.InitDoneOrig, rep.InitDoneStripped)
+		if rep.StartupNote != "" {
+			fmt.Printf("    %s\n", strings.TrimSuffix(rep.StartupNote, "; "))
+		}
 		if len(rep.SyscallDiff) > 0 {
 			fmt.Printf("    system calls during initialization that differ (%d, %d possibly state-changing):\n", len(rep.SyscallDiff), len(rep.StateChanging))
 			for _, d := range rep.SyscallDiff {
@@ -548,12 +559,12 @@ func runTest(args []string) error {
 // -<name>=false, or in the plan file); -fips-inits is opt-in because it
 // changes behavior under GODEBUG=fips140=on.
 type specFlags struct {
-	fmt, template, reflect, runtime, fips   *bool
-	noFmt, noTemplate, noReflect, noRuntime *bool
+	fmt, template, reflect, runtime, deps, fips     *bool
+	noFmt, noTemplate, noReflect, noRuntime, noDeps *bool
 }
 
 type spec struct {
-	fmtForce, fmtAuto, template, reflect, runtime, fips bool
+	fmtForce, fmtAuto, template, reflect, runtime, deps, fips bool
 }
 
 func addSpecFlags(fs *flag.FlagSet) *specFlags {
@@ -562,11 +573,13 @@ func addSpecFlags(fs *flag.FlagSet) *specFlags {
 		template:   fs.Bool("template", true, "restrict text/template's reflective method lookup to the names used in the program's templates (when all templates are known)"),
 		reflect:    fs.Bool("reflect", true, "restrict the keep-all-methods fallback of reflection to the receiver types found by type flow analysis (plus plan reflect_extra_types)"),
 		runtime:    fs.Bool("runtime", true, "remove runtime subsystems the program cannot enable (execution tracer without runtime/trace, CPU profiler without runtime/pprof)"),
+		deps:       fs.Bool("deps", true, "also rewrite third-party modules from the module cache (built from copies; the binary records the original modules)"),
 		fips:       fs.Bool("fips-inits", false, "also remove FIPS 140 module initializers (self-test registrations); only for programs never run with GODEBUG=fips140=on"),
 		noFmt:      fs.Bool("no-fmt", false, "disable the fmt specialization"),
 		noTemplate: fs.Bool("no-template", false, "disable the text/template specialization"),
 		noReflect:  fs.Bool("no-reflect", false, "disable the reflection allowlist"),
 		noRuntime:  fs.Bool("no-runtime", false, "disable runtime pruning"),
+		noDeps:     fs.Bool("no-deps", false, "leave modules in the module cache unchanged"),
 	}
 }
 
@@ -584,14 +597,15 @@ func (f *specFlags) resolve(set map[string]bool, pl *plan.Plan) spec {
 		}
 		return *on // default
 	}
-	var pf, pt, pr, prt *bool
+	var pf, pt, pr, prt, pd *bool
 	if pl != nil {
-		pf, pt, pr, prt = pl.Fmt, pl.Template, pl.Reflect, pl.Runtime
+		pf, pt, pr, prt, pd = pl.Fmt, pl.Template, pl.Reflect, pl.Runtime, pl.Deps
 	}
 	s := spec{
 		template: pick("template", f.template, f.noTemplate, pt),
 		reflect:  pick("reflect", f.reflect, f.noReflect, pr),
 		runtime:  pick("runtime", f.runtime, f.noRuntime, prt),
+		deps:     pick("deps", f.deps, f.noDeps, pd),
 		fips:     *f.fips,
 	}
 	fmtOn := pick("fmt", f.fmt, f.noFmt, pf)
@@ -618,6 +632,7 @@ func (f *specFlags) record(set map[string]bool, pl *plan.Plan) {
 	val("template", f.template, f.noTemplate, &pl.Template)
 	val("reflect", f.reflect, f.noReflect, &pl.Reflect)
 	val("runtime", f.runtime, f.noRuntime, &pl.Runtime)
+	val("deps", f.deps, f.noDeps, &pl.Deps)
 }
 
 // goValueFlags are go build flags that take a separate value.

@@ -24,7 +24,7 @@ go build ──▶ │ -toolexec replaces cmd/link with a       │──▶ com
                                 │
    3. effect analysis on SSA per initialization unit (one var initializer / one func init):
       - every global it writes is a dead variable (or known to be harmless)
-      - no system calls, goroutines, channels, unresolvable dynamic calls
+      - no system calls, no operations on channels it did not create, no unresolvable dynamic calls
       - nothing kept reads what it writes (fixpoint)
                                 │
    4. rewrite through -overlay: `var X = expr` → `var X T`, `func init() {...}` → empty body
@@ -57,7 +57,19 @@ Deterministic analysis alone is not enough, so the work is split:
   analysis on SSA, field-sensitive for fresh objects and type-aware. Every function is summarized by
   the globals it reads and writes, the parameters it writes through and the function-valued
   parameters it calls. Closures, higher-order calls such as `sync.Once.Do(f)`, recursive closures and
-  interface calls (class hierarchy analysis over run-time types) are handled.
+  interface calls (class hierarchy analysis over run-time types) are handled, and so are:
+  * functional options (`New(opts ...Option)` calling each `opt`): resolved at the call site from the
+    variadic arguments, including options built by factories (`WithN(1)`)
+  * iterators (`for x := range seq(t)`): the closure `seq` returns is analyzed with the arguments of
+    that call
+  * functions stored in unexported struct fields (`l.resolve()`): the callees are the values stored into
+    that field by code that can run (functions in the binary and what they reference); reflection
+    cannot set unexported fields
+  * goroutines and channels: `go f()` has the effects of a call, and sending, receiving or closing
+    changes the channel, so it is allowed on channels the unit creates (or unused state); values
+    received may point anywhere
+  * values that cannot hold pointers carry none (a `float64` taken from `(float64, error)` does not
+    point to what the error does)
 * **Knowledge base** (`internal/purity/knowledge.go`):
   * harmless globals: pools in `sync`, `fmt.ppFree`, caches of reflect, godebug and unique, runtime state
   * functions modeled instead of analyzed: runtime, atomics, reflect, mutexes, ...
@@ -240,6 +252,31 @@ Known limits: the provenance walk does not consider reflection or unsafe writes 
 is not taken in the code (hence the safety nets). Iterators such as `reflect.Type.Methods()` are
 attributed to the receivers at their call sites.
 
+## Third-party modules
+
+The go command refuses overlays of files beneath `GOMODCACHE`. Before the analysis, go-treeshake
+lists the packages of the build (and, for `go-treeshake test`, of the tested packages) and copies
+those that come from the module cache to `<user cache dir>/go-treeshake/mods/<module>@<version>/`
+(shared by all runs, since module versions are immutable). A separate `go.mod` with version-specific
+`replace` directives points the build at the copies (`-modfile`; your `go.mod` and `go.sum` are not
+touched), and the copies can be rewritten like your own code. The `-toolexec` shim then removes the
+traces of the copies:
+
+* the compiler's and assembler's `-trimpath` rewrites map file names back to the module cache (or to
+  `module@version` with `-trimpath`), so panics, `runtime.Caller` and DWARF show the usual paths
+* the module information given to the linker (`modinfo` in its importcfg) is restored: each dependency
+  appears with its version and the checksum from `go.sum`, without replacement
+
+so `go version -m` and `runtime/debug.ReadBuildInfo` report exactly what a normal build reports
+(checked by `scripts/verify-deps.sh`, which also compares the programs' output). The tool IDs of the
+build cache include a hash of the go-treeshake executable, so these objects never mix with normal
+builds. Workspaces, explicit `-mod`/`-modfile` and vendoring are left alone; `-no-deps` disables it.
+
+The linker escapes package paths in symbol names (`gopkg.in/yaml.v3` is `gopkg.in/yaml%2ev3`).
+go-treeshake decodes them when reading the graph; before that, variables of such packages looked absent
+from the binary and could be removed although used (found by `go-treeshake test` on go-treeshake
+itself, whose plan file writer uses yaml.v3).
+
 ## Plan file
 
 ```yaml
@@ -310,7 +347,7 @@ used through `GODEBUG=inittrace=1` (`go-treeshake inittrace`).
   * an initializer that would panic no longer panics (a broken program would start; behavior changes)
   * code that reads memory at computed addresses through unsafe
 * Never modified: the runtime, `internal/runtime/*`, files processed by cgo, the FIPS 140 module
-  (unless `-fips-inits`), and dependencies in the module cache (the go command refuses such overlays;
+  (unless `-fips-inits`), and, with `-no-deps`, dependencies in the module cache (the go command refuses such overlays;
   vendor them to include them). `-exclude` adds more.
 * The final binary is linked by the standard toolchain, except with the reflection allowlist (including
   `-reflect-allow`), which uses the patched linker: built from your GOROOT, with one additional check in

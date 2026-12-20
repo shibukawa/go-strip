@@ -27,7 +27,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/shibukawa/go-treeshake/internal/analyze"
@@ -70,11 +69,14 @@ type Report struct {
 	ReflectSeen    []string `json:"reflect_seen,omitempty"`
 	ReflectMissing []string `json:"reflect_missing,omitempty"`
 	// Start-up comparison.
-	StartupChecked   bool     `json:"startup_checked"`
-	InitDoneOrig     bool     `json:"init_done_original"`
-	InitDoneStripped bool     `json:"init_done_stripped"`
-	SyscallDiff      []string `json:"syscall_diff,omitempty"`
-	StateChanging    []string `json:"syscall_diff_state_changing,omitempty"`
+	StartupChecked   bool `json:"startup_checked"`
+	InitDoneOrig     bool `json:"init_done_original"`
+	InitDoneStripped bool `json:"init_done_stripped"`
+	// StartupNote explains a run that did not reach the end of
+	// initialization (exit status and first output line).
+	StartupNote   string   `json:"startup_note,omitempty"`
+	SyscallDiff   []string `json:"syscall_diff,omitempty"`
+	StateChanging []string `json:"syscall_diff_state_changing,omitempty"`
 	// VerifiedWarnings are units whose "may panic" warning no longer
 	// applies: deterministic, and the original program initialized.
 	VerifiedWarnings []string `json:"verified_warnings,omitempty"`
@@ -100,6 +102,7 @@ func Run(opt Options) (*Report, error) {
 	a := opt.Analyze
 	a.DryRun = true
 	a.Output = ""
+	a.DepsPackages = opt.TestPatterns
 	logf("analyzing %s ...", strings.Join(a.Build.Packages, " "))
 	prod, err := analyze.Run(a)
 	if err != nil {
@@ -128,14 +131,14 @@ func Run(opt Options) (*Report, error) {
 			dir := filepath.Join(a.WorkDir, "testbin")
 			os.MkdirAll(dir, 0o755)
 			name := strings.NewReplacer("/", "_", ".", "_").Replace(p.path)
-			orig := filepath.Join(dir, name+".orig.test")
+			orig := filepath.Join(dir, name+".orig.test"+toolchain.ExeSuffix())
 			cfg := a.Build
 			cfg.Packages, cfg.Test, cfg.Overlay = []string{p.path}, true, ""
 			if err := toolchain.Build(cfg, orig, ""); err != nil {
 				pr.Error = "building original test binary: " + firstLine(err.Error())
 				return
 			}
-			tb, err := prod.BuildTest(p.path, filepath.Join(dir, name+".strip.test"), trace, logf)
+			tb, err := prod.BuildTest(p.path, filepath.Join(dir, name+".strip.test"+toolchain.ExeSuffix()), trace, logf)
 			if err != nil {
 				pr.Error = "building stripped test binary: " + lastLines(err.Error(), 4)
 				return
@@ -143,6 +146,10 @@ func Run(opt Options) (*Report, error) {
 			pr.Applied, pr.Excluded = tb.Applied, tb.Excluded
 			oOut, oCode := runTest(orig, p.dir, opt.Run, opt.Timeout)
 			sRaw, sCode := runTest(tb.Binary, p.dir, opt.Run, opt.Timeout)
+			if oCode == -1 || sCode == -1 {
+				pr.Error = "running test binaries: " + firstLine(oOut) + " / " + firstLine(sRaw)
+				return
+			}
 			var sOut strings.Builder
 			pr.ReflectTypes = reflecttrace.Parse(strings.NewReader(sRaw), &sOut)
 			for _, t := range pr.ReflectTypes {
@@ -235,7 +242,7 @@ func runTest(bin, dir, run string, timeout time.Duration) (string, int) {
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	startup.SetProcessGroup(cmd)
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
@@ -243,7 +250,7 @@ func runTest(bin, dir, run string, timeout time.Duration) (string, int) {
 	if ee, ok := err.(*exec.ExitError); ok {
 		code = ee.ExitCode()
 	} else if err != nil {
-		code = -1
+		return err.Error(), -1 // could not run (or killed by the timeout)
 	}
 	return out.String(), code
 }
@@ -282,7 +289,7 @@ func checkStartup(opt Options, prod *analyze.Report, rep *Report, goroot string,
 	}
 	dir := filepath.Join(opt.Analyze.WorkDir, "startup")
 	os.MkdirAll(dir, 0o755)
-	orig, strip := filepath.Join(dir, "orig"), filepath.Join(dir, "stripped")
+	orig, strip := filepath.Join(dir, "orig"+toolchain.ExeSuffix()), filepath.Join(dir, "stripped"+toolchain.ExeSuffix())
 	if err := prod.BuildVariant(orig, marker, true, logf); err != nil {
 		return err
 	}
@@ -300,6 +307,15 @@ func checkStartup(opt Options, prod *analyze.Report, rep *Report, goroot string,
 	}
 	rep.StartupChecked = true
 	rep.InitDoneOrig, rep.InitDoneStripped = o.InitDone, s.InitDone
+	for _, r := range []struct {
+		name string
+		res  *startup.Result
+	}{{"original", o}, {"stripped", s}} {
+		if !r.res.InitDone {
+			first, _, _ := strings.Cut(strings.TrimSpace(r.res.Output), "\n")
+			rep.StartupNote += fmt.Sprintf("%s: exit %d, output %q; ", r.name, r.res.Exit, first)
+		}
+	}
 	if trace {
 		rep.SyscallDiff = startup.Diff(o.Syscalls, s.Syscalls)
 		for _, d := range rep.SyscallDiff {

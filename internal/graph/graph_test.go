@@ -60,3 +60,17 @@ func TestIsInitFunc(t *testing.T) {
 		}
 	}
 }
+
+func TestUnescape(t *testing.T) {
+	for in, want := range map[string]string{
+		"gopkg.in/yaml%2ev3.structMap":     "gopkg.in/yaml.v3.structMap",
+		"type:*gopkg.in/yaml%2ev3.encoder": "type:*gopkg.in/yaml.v3.encoder",
+		"example.com/a%25b.(*T).M":         "example.com/a%b.(*T).M",
+		"fmt.Println":                      "fmt.Println",
+		"x%2":                              "x%2",
+	} {
+		if got := Unescape(in); got != want {
+			t.Errorf("Unescape(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

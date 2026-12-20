@@ -85,6 +85,7 @@ size: 5361966 -> 2727702 bytes (-2634264, -49.13%)
 | `-no-template` | 有効 | `text/template`・`html/template` のテンプレートがすべてビルド時に分かるとき、テンプレートから呼べるメソッドだけを残させる |
 | `-no-reflect` | 有効 | `reflect` の `Method`/`MethodByName` が非定数の引数で呼ばれるとき、全型の exported メソッドではなく、その呼び出しに届きうる型のメソッドだけを残す |
 | `-no-runtime` | 有効 | プログラムが有効にできない実行トレーサと CPU プロファイラを runtime から取り除く（`runtime/trace` や `runtime/pprof` を使わない場合） |
+| `-no-deps` | 有効 | module cache にあるサードパーティのモジュールも書き換える。コピーからビルドし（`go.mod` は変更しない）、バイナリに入るファイル名とモジュール情報（`go version -m`、`runtime/debug.ReadBuildInfo`）は通常のビルドと同じになる |
 | `-fips-inits` | 無効 | FIPS 140 暗号モジュール内の初期化（自己テストの登録）も取り除く。`GODEBUG=fips140=on` で実行しないプログラム向け |
 | `-plan ファイル` | | プランファイルに従い、更新する（後述） |
 | `-v` | | すべての判断と理由を表示する |
@@ -226,14 +227,19 @@ jobs:
 
 ## 制約
 
-* module cache にあるサードパーティのモジュールは書き換えません。go コマンドが `GOMODCACHE` 内のファイルの overlay を
-  許さないためで、それらの初期化は残ります。vendor したモジュール（`go mod vendor`）は書き換えます。
+* go コマンドは module cache 内のファイルの overlay を許さないため、書き換える可能性のあるサードパーティのパッケージは
+  コピー（ユーザーキャッシュディレクトリの `go-treeshake/mods`）から、`replace` を足した別の `go.mod`（`-modfile`）でビルドし、
+  ファイル名とモジュール情報を通常のビルドと同じものに戻します。`-no-deps`、ワークスペース（`go.work`）、自分で `-mod`/`-modfile`
+  を指定した場合はこれを行いません。vendor したモジュールはそのまま書き換えます。
 * runtime、`internal/runtime/*`、cgo で処理されたファイル、FIPS 140 モジュール（`-fips-inits` を付けない場合）には手を触れません。
 * panic する初期化子（不正な定数に対する `regexp.MustCompile` など）を消すと、その panic も起きなくなります。そうした項目には
   プランファイルで `may panic` が付き、初期化子が決定的なら `go-treeshake test` で検証します。
 * リフレクションの許可リストは、静的解析と実行時の安全網を組み合わせたものです。詳しくは
   [docs/design.ja.md](docs/design.ja.md#リフレクションの全メソッド保持-reflect) を参照してください。
-* 実行時の動作は Linux（ELF）と WebAssembly（Node.js）で確認しています。Windows（PE）と macOS（Mach-O）はサイズのみの確認です。
+* 実行時の動作は Linux（ELF）、WebAssembly（Node.js）、CI（`.github/workflows/verify.yml`）で Windows（PE）と macOS（Mach-O）で
+  確認しています。
+* 非常に大きなプログラムでは、リフレクションの型フロー解析が上限（`GOTREESHAKE_REFLFLOW_BUDGET`）を超えることがあります。その場合は
+  リフレクションの許可リストだけを使わずにビルドします（他の削減は行います）。
 * Go 1.27.5 と Go 1.28rc1 で検証しています（開発は Go 1.27.1）。go-treeshake は GOROOT のリンカと、runtime・標準ライブラリのいくつかのファイルに、文字列の
   一致を手がかりにパッチを当てます。一致しない場合はエラーで止まります。
 
