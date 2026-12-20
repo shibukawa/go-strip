@@ -159,7 +159,13 @@ func PrepareModCopy(cfg Config, extra []string, workDir string, log io.Writer) (
 		}
 		fmt.Fprintf(&b, "replace %s %s => %s\n", m.Path, m.Version, strconv.Quote(dst))
 	}
-	mc := &ModCopy{Root: root, ModCache: modcache, Modules: len(mods)}
+	// File names are mapped to the real module cache, also when the build
+	// goes through the symlink of RedirectModCache.
+	realMC := modcache
+	if from, to, ok := strings.Cut(os.Getenv(envModLink), "=>"); ok && from == modcache {
+		realMC = to
+	}
+	mc := &ModCopy{Root: root, ModCache: realMC, Modules: len(mods)}
 	mc.ModFile = filepath.Join(workDir, "go.treeshake.mod")
 	if err := os.WriteFile(mc.ModFile, b.Bytes(), 0o644); err != nil {
 		return nil, err
@@ -329,22 +335,37 @@ func DisplayPath(path string) string {
 // It returns the (possibly rewritten) arguments.
 func modCopyToolexec(tool string, args []string) ([]string, error) {
 	root := os.Getenv(envModRoot)
-	if root == "" {
+	link := os.Getenv(envModLink)
+	if root == "" && link == "" {
 		return args, nil
+	}
+	rewrite := func(rules string) string {
+		if root != "" {
+			rules = rewriteTrimpath(rules, root, os.Getenv(envModCache), os.Getenv(envModTrim) == "1")
+		}
+		if link != "" {
+			// Packages read through the module cache symlink (see
+			// RedirectModCache) get their usual names.
+			rules = link + ";" + rules
+		}
+		return rules
 	}
 	switch tool {
 	case "compile", "asm", "cgo":
 		for i := 0; i+1 < len(args); i++ {
 			if args[i] == "-trimpath" {
-				args[i+1] = rewriteTrimpath(args[i+1], root, os.Getenv(envModCache), os.Getenv(envModTrim) == "1")
+				args[i+1] = rewrite(args[i+1])
 				return args, nil
 			}
 			if v, ok := strings.CutPrefix(args[i], "-trimpath="); ok {
-				args[i] = "-trimpath=" + rewriteTrimpath(v, root, os.Getenv(envModCache), os.Getenv(envModTrim) == "1")
+				args[i] = "-trimpath=" + rewrite(v)
 				return args, nil
 			}
 		}
 	case "link":
+		if root == "" {
+			return args, nil
+		}
 		for i := 0; i+1 < len(args); i++ {
 			if args[i] == "-importcfg" {
 				p, err := fixImportcfg(args[i+1], root)

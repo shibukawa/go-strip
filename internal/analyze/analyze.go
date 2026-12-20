@@ -645,7 +645,8 @@ func loadConfig(opt Options, mode packages.LoadMode, overlay map[string][]byte) 
 }
 
 // analyzeRound decides which units to remove in this round.
-var modCache, _ = toolchain.GoEnv("GOMODCACHE")
+// modCache is read when needed: RedirectModCache may change it at start.
+func modCache() string { v, _ := toolchain.GoEnv("GOMODCACHE"); return v }
 
 func analyzeRound(opt Options, g *graph.Graph, files map[string]*srcFile, dead, relevant map[string]bool, exclude []string, alreadyRemoved map[string]bool, round int) (map[string]Decision, []*unit, error) {
 	// 1. List packages (cheap) to find the files of relevant packages.
@@ -660,6 +661,7 @@ func analyzeRound(opt Options, g *graph.Graph, files map[string]*srcFile, dead, 
 	}
 	fset := token.NewFileSet()
 	counter := 0
+	mc := modCache()
 	var allUnits []*unit
 	synthByName := map[string]*unit{} // pkg|synth -> unit
 	packages.Visit(roots, nil, func(p *packages.Package) {
@@ -675,7 +677,7 @@ func analyzeRound(opt Options, g *graph.Graph, files map[string]*srcFile, dead, 
 			if !compiled[path] {
 				continue // cgo-processed file: skip
 			}
-			if modCache != "" && strings.HasPrefix(path, modCache+string(filepath.Separator)) {
+			if mc != "" && strings.HasPrefix(path, mc+string(filepath.Separator)) {
 				// The go command refuses overlays of module cache files;
 				// dependencies can be rewritten only when vendored.
 				continue

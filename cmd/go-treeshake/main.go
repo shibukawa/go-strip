@@ -38,6 +38,12 @@ func main() {
 		usage()
 	}
 	var err error
+	if os.Args[1] != "toolexec" {
+		if err := toolchain.RedirectModCache(); err != nil {
+			fmt.Fprintln(os.Stderr, "go-treeshake:", err)
+			os.Exit(1)
+		}
+	}
 	switch os.Args[1] {
 	case "toolexec":
 		err = toolchain.Toolexec(os.Args[2:])

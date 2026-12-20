@@ -29,7 +29,7 @@ func Toolexec(args []string) error {
 	}
 	tool := args[0]
 	base := strings.TrimSuffix(filepath.Base(tool), ".exe")
-	if os.Getenv(envModRoot) != "" && len(args) > 1 && args[1] == "-V=full" && !(base == "link" && os.Getenv(envLinker) != "") {
+	if (os.Getenv(envModRoot) != "" || os.Getenv(envModLink) != "") && len(args) > 1 && args[1] == "-V=full" && !(base == "link" && os.Getenv(envLinker) != "") {
 		// The output of builds from module copies differs (file names,
 		// build information): keep it apart in the build cache.
 		out, err := exec.Command(tool, "-V=full").Output()
@@ -93,7 +93,7 @@ func Build(cfg Config, output, graphOut string) error {
 		args = append(args, "-overlay", cfg.Overlay)
 	}
 	env := append(os.Environ(), cfg.Env...)
-	toolexec := false
+	toolexec := os.Getenv(envModLink) != ""
 	if cfg.ModCopy != nil {
 		args, env = cfg.ModCopy.apply(args, env, cfg.BuildArgs)
 		toolexec = true
