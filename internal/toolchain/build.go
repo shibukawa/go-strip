@@ -169,3 +169,10 @@ func selfHash() string {
 	io.Copy(h, f)
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
+
+// ExeSuffix is the executable suffix of the target ("go env GOEXE": ".exe"
+// for Windows, empty otherwise).
+func ExeSuffix() string {
+	s, _ := GoEnv("GOEXE")
+	return s
+}

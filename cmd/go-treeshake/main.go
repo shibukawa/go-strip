@@ -148,8 +148,8 @@ func runBuild(mode string, args []string) error {
 	}
 	if mode == "build" && *out == "" {
 		*out = filepath.Base(mustAbs(pkgs[0]))
-		if os.Getenv("GOOS") == "windows" {
-			*out += ".exe"
+		if sfx := toolchain.ExeSuffix(); sfx != "" {
+			*out += sfx // GOOS=windows, also when it is the host
 		} else if os.Getenv("GOARCH") == "wasm" {
 			*out += ".wasm"
 		}
@@ -358,7 +358,7 @@ func runReflectTrace(args []string) error {
 	}
 	bin := *keep
 	if bin == "" {
-		bin = filepath.Join(dir, "traced")
+		bin = filepath.Join(dir, "traced"+toolchain.ExeSuffix())
 	}
 	cwd, _ := os.Getwd()
 	if err := toolchain.Build(toolchain.Config{Dir: cwd, Packages: pkgs, BuildArgs: buildArgs, Overlay: ovPath}, bin, ""); err != nil {
@@ -505,6 +505,9 @@ func runTest(args []string) error {
 	}
 	if rep.StartupChecked {
 		fmt.Printf("start-up: original initialized=%v, stripped initialized=%v\n", rep.InitDoneOrig, rep.InitDoneStripped)
+		if rep.StartupNote != "" {
+			fmt.Printf("    %s\n", strings.TrimSuffix(rep.StartupNote, "; "))
+		}
 		if len(rep.SyscallDiff) > 0 {
 			fmt.Printf("    system calls during initialization that differ (%d, %d possibly state-changing):\n", len(rep.SyscallDiff), len(rep.StateChanging))
 			for _, d := range rep.SyscallDiff {
