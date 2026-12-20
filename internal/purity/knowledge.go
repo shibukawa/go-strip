@@ -317,8 +317,43 @@ func (k *Knowledge) CallSiteModel(fa *funcAnalysis, callee *ssa.Function, c *ssa
 	case "fmt.Sprintf", "fmt.Sprint", "fmt.Sprintln", "fmt.Errorf",
 		"fmt.Appendf", "fmt.Append", "fmt.Appendln":
 		return fmtModel(fa, c, args, result)
+	case "fmt.Sscan", "fmt.Sscanln", "fmt.Sscanf":
+		return sscanModel(fa, c, args, result)
 	}
 	return false
+}
+
+// sscanModel: scanning a string reads only the string (and the format) and
+// writes through the operands, calling their Scan methods if they have one.
+// Operands of interface type (dynamic type unknown) are not modeled.
+func sscanModel(fa *funcAnalysis, c *ssa.CallCommon, args []locset, result ssa.Value) bool {
+	if len(c.Args) == 0 {
+		return false
+	}
+	operands, ok := varargsOperands(c.Args[len(c.Args)-1])
+	if !ok {
+		return false
+	}
+	for _, op := range operands {
+		if types.IsInterface(op.Type()) {
+			return false
+		}
+	}
+	all := locset{}
+	for _, l := range args {
+		all.addAll(fa.reach(l))
+	}
+	for _, op := range operands {
+		fa.write(fa.reach(fa.loc(op)), "scan")
+		if fn := fa.a.lookupMethod(op.Type(), "Scan"); fn != nil {
+			fa.applyIndirect(fn, nil, all)
+		}
+	}
+	if result != nil {
+		// (n int, err error): the error is new.
+		fa.flow(result, locset{obj{k: kFresh, site: result}: {}})
+	}
+	return true
 }
 
 // fmtModel: formatting into a fresh buffer is pure except for the methods
@@ -332,7 +367,13 @@ func fmtModel(fa *funcAnalysis, c *ssa.CallCommon, args []locset, result ssa.Val
 	va := c.Args[len(c.Args)-1]
 	operands, ok := varargsOperands(va)
 	if !ok {
-		return false
+		// A forwarded []any (fmt.Sprintf(format, args...)): every operand
+		// is an interface of unknown dynamic type, treated below like any
+		// interface operand.
+		if !isAnySlice(va.Type()) {
+			return false
+		}
+		operands = nil
 	}
 	all := locset{}
 	for _, l := range args {
@@ -359,6 +400,15 @@ func fmtModel(fa *funcAnalysis, c *ssa.CallCommon, args []locset, result ssa.Val
 		fa.storeInto(locset{site: {}}, all) // Errorf("%w") keeps the operand
 	}
 	return true
+}
+
+func isAnySlice(t types.Type) bool {
+	sl, ok := t.Underlying().(*types.Slice)
+	if !ok {
+		return false
+	}
+	it, ok := sl.Elem().Underlying().(*types.Interface)
+	return ok && it.Empty()
 }
 
 // varargsOperands recovers the values boxed into a variadic []any argument.
