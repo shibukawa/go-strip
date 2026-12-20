@@ -236,8 +236,10 @@ jobs:
   プランファイルで `may panic` が付き、初期化子が決定的なら `go-treeshake test` で検証します。
 * リフレクションの許可リストは、静的解析と実行時の安全網を組み合わせたものです。詳しくは
   [docs/design.ja.md](docs/design.ja.md#リフレクションの全メソッド保持-reflect) を参照してください。
-* 実行時の動作は手元では Linux（ELF）と WebAssembly（Node.js）で確認しています。CI（`.github/workflows/verify.yml`）で同じ回帰テストを
-  Windows（PE）と macOS（Mach-O）でも実行します。
+* 実行時の動作は Linux（ELF）、WebAssembly（Node.js）、CI（`.github/workflows/verify.yml`）で Windows（PE）と macOS（Mach-O）で
+  確認しています。
+* 非常に大きなプログラムでは、リフレクションの型フロー解析が上限（`GOTREESHAKE_REFLFLOW_BUDGET`）を超えることがあります。その場合は
+  リフレクションの許可リストだけを使わずにビルドします（他の削減は行います）。
 * Go 1.27.5 と Go 1.28rc1 で検証しています（開発は Go 1.27.1）。go-treeshake は GOROOT のリンカと、runtime・標準ライブラリのいくつかのファイルに、文字列の
   一致を手がかりにパッチを当てます。一致しない場合はエラーで止まります。
 

@@ -252,8 +252,10 @@ How each of these is decided is described in [docs/design.md](docs/design.md).
   them when the initializer is deterministic.
 * The reflection allowlist combines static analysis with run-time safety nets; see
   [docs/design.md](docs/design.md#reflection-allowlist--reflect).
-* Run-time behavior is verified on Linux (ELF) and WebAssembly (Node.js) locally; the CI workflow
-  (`.github/workflows/verify.yml`) runs the same regression tests on Windows (PE) and macOS (Mach-O).
+* Run-time behavior is verified on Linux (ELF), WebAssembly (Node.js), and, in CI
+  (`.github/workflows/verify.yml`), Windows (PE) and macOS (Mach-O).
+* For very large programs the reflection type flow analysis may exceed its budget
+  (`GOTREESHAKE_REFLFLOW_BUDGET`); the reflection allowlist is then not applied (the rest is).
 * Verified with Go 1.27.5 and Go 1.28rc1 (developed with Go 1.27.1). go-treeshake patches the linker and a few runtime and standard
   library files from your GOROOT at exact text anchors, and stops with an error if they changed.
 

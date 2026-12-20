@@ -39,6 +39,7 @@ and the self check on Linux, Windows and macOS.
 | regression (`scripts/verify.sh`) | 27 / 27 identical output | 27 / 27 identical output |
 | standard library sweep | 179 / 179 identical behavior | 183 / 183 identical behavior |
 | wasm runs (js/wasm, wasip1) | 10 / 10 identical output | 10 / 10 identical output |
+| Windows and macOS (CI, Go 1.27.5) | all checks pass | |
 | `go-treeshake test` on `testdata/apptests` | no regression | no regression |
 | third-party modules (`scripts/verify-deps.sh`) | 5 / 5 identical output and module information | 5 / 5 identical output and module information |
 | `go-treeshake test` on go-treeshake itself | 13 packages, no regression, no system call difference | 13 packages, no regression, no system call difference |
@@ -105,7 +106,7 @@ specializations.
 
 `scripts/cross.sh` with default options (`GOTREESHAKE_FLAGS=""`). ✓ = the wasm build was run under
 Node.js and its output is identical to the original. PE and Mach-O binaries cannot be run in this
-environment; their sizes were checked.
+environment; their sizes were checked here, and they are run in CI (below).
 
 Go 1.27.5:
 
@@ -130,6 +131,57 @@ Go 1.28rc1:
 Start-up cost goes down too (`go-treeshake inittrace`; measured on Go 1.27.1): cli performs 128
 instead of 166 allocations during initialization (21.7 KB instead of 23.2 KB), httpjson 258 instead of
 315 (35.0 KB instead of 38.6 KB).
+
+## Windows and macOS (CI)
+
+`.github/workflows/verify.yml` runs the unit tests, `scripts/verify.sh`, `scripts/verify-deps.sh` and
+`scripts/verify-self.sh` on GitHub-hosted runners, so PE and Mach-O binaries are run, not only measured.
+Go 1.27.5; all checks pass on all three.
+
+| | Windows (windows/amd64, PE) | macOS (darwin/arm64, Mach-O) |
+|---|---|---|
+| regression (`scripts/verify.sh`) | 27 / 27 identical output | 27 / 27 identical output |
+| third-party modules | 5 / 5 identical output and module information | 5 / 5 identical output and module information |
+| `go-treeshake test` on go-treeshake | 13 packages, no regression | 13 packages, no regression |
+| hello, default | 2,500,096 → 1,967,616 (-21.3%) | 2,429,746 → 1,958,290 (-19.4%) |
+| cli, default | 4,982,784 → 3,754,496 (-24.7%) | 4,740,114 → 3,612,082 (-23.8%) |
+| rpcdemo, default | 8,972,800 → 4,669,952 (-48.0%) | 8,543,202 → 4,442,946 (-48.0%) |
+| `import _ "google.golang.org/grpc"` | 16,285,184 → 10,087,424 (-38.1%) | 15,501,922 → 9,471,218 (-38.9%) |
+
+Getting there fixed Windows-only problems: process groups (`Setpgid`) and executable names without
+`.exe` in go-treeshake itself, an unrelated `strace` shipped with Git for Windows being taken for the Linux
+one, and a test binary that could not be started counting as "no regression" (it is now an error).
+
+## Real programs
+
+Programs built with `go build` and with `go-treeshake build` (default options, Go 1.27.1, linux/amd64),
+both run with the same arguments (`--help` for command-line tools); output and exit status compared.
+Without a display, the GUI programs stop when they open their window; their behavior up to that point
+(including the panic message and stack) is compared.
+
+| program | `go build` → `go-treeshake build` | behavior |
+|---|---:|---|
+| an Ebitengine game | 14,761,368 → 11,921,456 (-19.2%) | same |
+| guigui `example/calc` | 20,727,560 → 17,845,552 (-13.9%) | same |
+| guigui `example/gallery` | 44,314,456 → 40,409,752 (-8.8%) | same |
+| guigui `example/todo` | 40,873,152 → 37,944,512 (-7.2%) | same |
+| a container build tool | 57,718,656 → 48,366,160 (-16.2%) | same |
+| its helper command | 2,946,569 → 2,774,869 (-5.8%) | same |
+| an AI assistant, 8 commands (servers, CLI) | 19.0–64.5 MB, -1.5% to -9.4% | same (all 8) |
+| a document tool, 2 commands | 53,552,258 → 48,967,507 (-8.6%); 62,842,121 → 61,827,284 (-1.6%) | same |
+
+Found and fixed with these:
+
+* **Scalability of the reflection type flow.** On the 62 MB document tool the analysis ran out of memory
+  (22 GB). Edges are now deduplicated and, when a newly reached method adds edges, only the new edges get
+  the types their sources already hold. For programs this large it can still exceed its budget (30 million
+  facts, `GOTREESHAKE_REFLFLOW_BUDGET`); the allowlist is then not applied, with the reason, and the build
+  continues (167 s, 8 GB at peak).
+* **Toolchains downloaded by the go command.** With `toolchain go1.27.4` in go.mod, GOROOT lies inside the
+  module cache, where the go command refuses overlays, so the patched linker could not be built.
+  go-treeshake now points GOMODCACHE at a symlink to the same cache and runs that toolchain directly
+  (`GOTOOLCHAIN=local`), so GOROOT keeps a path that may be overlaid; names are mapped back as for
+  module copies. (Not on Windows, where it reports how to avoid it.)
 
 ## Standard library blank-import sweep
 
