@@ -25,9 +25,10 @@ type Entry struct {
 var lineRE = regexp.MustCompile(`^init (\S+) @[0-9.]+ ms, ([0-9.]+) ms clock, ([0-9]+) bytes, ([0-9]+) allocs`)
 
 // Parse extracts entries from stderr output.
-func Parse(r io.Reader) []Entry {
+func Parse(r io.Reader) ([]Entry, error) {
 	var out []Entry
 	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 1<<20), 1<<24)
 	for sc.Scan() {
 		m := lineRE.FindStringSubmatch(sc.Text())
 		if m == nil {
@@ -38,7 +39,7 @@ func Parse(r io.Reader) []Entry {
 		a, _ := strconv.ParseInt(m[4], 10, 64)
 		out = append(out, Entry{m[1], c, b, a})
 	}
-	return out
+	return out, sc.Err()
 }
 
 // Collect runs the binary and returns the entries.
@@ -49,7 +50,7 @@ func Collect(bin string, args []string) ([]Entry, error) {
 	cmd.Stderr = &stderr
 	cmd.Stdout = io.Discard
 	_ = cmd.Run() // the program's own exit status is irrelevant
-	return Parse(&stderr), nil
+	return Parse(&stderr)
 }
 
 // Run prints a summary sorted by allocated bytes.

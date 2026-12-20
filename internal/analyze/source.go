@@ -34,7 +34,7 @@ type unit struct {
 	// binary once the unit is removed.
 	checkVars  []string
 	line       int  // source line of the declaration
-	keepNote   bool // annotated with //go-strip:keep
+	keepNote   bool // annotated with //go-treeshake:keep
 	rewriteErr string
 	// Source offsets (filled from parsing)
 	specStart, specEnd int // byte range of the ValueSpec (unitVar) or FuncDecl body (unitInit)
@@ -67,7 +67,7 @@ func linkerPkgPath(p *packages.Package) string {
 // per package-level initialized variable spec, so that the SSA builder gives us
 // a function containing exactly that initializer:
 //
-//	var a, b = f()   =>   func _gostrip_v12() { a, b = f() }
+//	var a, b = f()   =>   func _gotreeshake_v12() { a, b = f() }
 //
 // Explicit init functions need no synthetic counterpart.
 func prepareSynthetic(fset *token.FileSet, f *srcFile, counter *int) ([]byte, error) {
@@ -80,7 +80,7 @@ func prepareSynthetic(fset *token.FileSet, f *srcFile, counter *int) ([]byte, er
 	off := func(p token.Pos) int { return tf.Offset(p) }
 	var buf bytes.Buffer
 	buf.Write(f.src)
-	buf.WriteString("\n\n// Code appended by go-strip for analysis only.\n")
+	buf.WriteString("\n\n// Code appended by go-treeshake for analysis only.\n")
 	initIdx := 0
 	for _, d := range af.Decls {
 		switch d := d.(type) {
@@ -104,7 +104,7 @@ func prepareSynthetic(fset *token.FileSet, f *srcFile, counter *int) ([]byte, er
 				}
 				emit := func(idx []int, lhs []string, rhs string) {
 					*counter++
-					name := fmt.Sprintf("_gostrip_v%d", *counter)
+					name := fmt.Sprintf("_gotreeshake_v%d", *counter)
 					fmt.Fprintf(&buf, "func %s() { %s = %s }\n", name, strings.Join(lhs, ", "), rhs)
 					f.units = append(f.units, &unit{
 						kind: unitVar, pkg: f.pkg, file: f.path, synth: name,
@@ -145,8 +145,8 @@ func prepareSynthetic(fset *token.FileSet, f *srcFile, counter *int) ([]byte, er
 	return buf.Bytes(), nil
 }
 
-// KeepDirective marks a var spec or func init that go-strip must not remove.
-const KeepDirective = "//go-strip:keep"
+// KeepDirective marks a var spec or func init that go-treeshake must not remove.
+const KeepDirective = "//go-treeshake:keep"
 
 func hasKeep(cg *ast.CommentGroup) bool {
 	if cg == nil {

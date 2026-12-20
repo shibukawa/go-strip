@@ -1,4 +1,4 @@
-// Package testrun validates go-strip's decisions with the program's own
+// Package testrun validates go-treeshake's decisions with the program's own
 // tests and with run-time observation:
 //
 //  1. The production analysis is run for the main package.
@@ -30,10 +30,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/shibukawa/go-strip/internal/analyze"
-	"github.com/shibukawa/go-strip/internal/reflecttrace"
-	"github.com/shibukawa/go-strip/internal/startup"
-	"github.com/shibukawa/go-strip/internal/toolchain"
+	"github.com/shibukawa/go-treeshake/internal/analyze"
+	"github.com/shibukawa/go-treeshake/internal/reflecttrace"
+	"github.com/shibukawa/go-treeshake/internal/startup"
+	"github.com/shibukawa/go-treeshake/internal/toolchain"
 )
 
 // Options configures a validation run.
@@ -172,7 +172,7 @@ func Run(opt Options) (*Report, error) {
 		case len(pr.Regressions) > 0:
 			status = "REGRESSION " + strings.Join(pr.Regressions, ", ")
 		case !pr.OrigPass:
-			status = "ok (fails without go-strip too)"
+			status = "ok (fails without go-treeshake too)"
 		}
 		logf("  %-40s removals %4d (excluded %d)  %s", p.path, pr.Applied, len(pr.Excluded), status)
 		rep.Packages = append(rep.Packages, pr)

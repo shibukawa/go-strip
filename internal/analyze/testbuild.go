@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/shibukawa/go-strip/internal/graph"
-	"github.com/shibukawa/go-strip/internal/toolchain"
+	"github.com/shibukawa/go-treeshake/internal/graph"
+	"github.com/shibukawa/go-treeshake/internal/toolchain"
 )
 
 // TestBuild is a test binary built with the production removals.
@@ -139,7 +139,7 @@ func (rep *Report) BuildVariant(out string, extra map[string][]byte, original bo
 	return toolchain.Build(cfg, out, "")
 }
 
-// FileContent returns the content go-strip gives path in the stripped
+// FileContent returns the content go-treeshake gives path in the stripped
 // build, or nil when the file is not rewritten.
 func (rep *Report) FileContent(path string) []byte {
 	if rep.st == nil {

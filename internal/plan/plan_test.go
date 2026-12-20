@@ -6,11 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/shibukawa/go-strip/internal/analyze"
+	"github.com/shibukawa/go-treeshake/internal/analyze"
 )
 
 func TestMergeKeepsUserChoices(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "go-strip.yaml")
+	p := filepath.Join(t.TempDir(), "go-treeshake.yaml")
 	pl := &Plan{}
 	pl.Merge(&analyze.Report{
 		Removed: []analyze.Decision{{Unit: "a: var X", File: "/x/a.go:3"}, {Unit: "b: var Y", Warnings: []string{"may panic: calls regexp.MustCompile"}}},

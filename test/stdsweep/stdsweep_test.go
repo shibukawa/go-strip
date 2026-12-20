@@ -1,5 +1,5 @@
 // Package stdsweep measures, for every importable standard library package,
-// how much binary size a blank import costs and how much of that go-strip
+// how much binary size a blank import costs and how much of that go-treeshake
 // removes:
 //
 //	package main
@@ -8,23 +8,24 @@
 //
 //	func main() { print("hello") }
 //
-// It is a long-running sweep (one plain build and one go-strip build per
-// package), so it only runs when GOSTRIP_STD_SWEEP=1:
+// It is a long-running sweep (one plain build and one go-treeshake build per
+// package), so it only runs when GOTREESHAKE_STD_SWEEP=1:
 //
-//	GOSTRIP_STD_SWEEP=1 go test ./test/stdsweep -timeout 2h -v
+//	GOTREESHAKE_STD_SWEEP=1 go test ./test/stdsweep -timeout 2h -v
 //
 // Options (environment):
 //
-//	GOSTRIP_STD_SWEEP_PKGS    comma separated packages (default: all of `go list std`
+//	GOTREESHAKE_STD_SWEEP_PKGS    comma separated packages (default: all of `go list std`
 //	                          except internal, vendor and cmd)
-//	GOSTRIP_STD_SWEEP_FLAGS   go-strip flags (default: none, i.e. go-strip's defaults)
-//	GOSTRIP_STD_SWEEP_LDFLAGS extra -ldflags for both builds, e.g. "-s -w"
-//	GOSTRIP_STD_SWEEP_JOBS    parallel packages (default NumCPU/4)
-//	GOSTRIP_STD_SWEEP_OUT     report directory (default test/stdsweep/report)
+//	GOTREESHAKE_STD_SWEEP_FLAGS   go-treeshake flags (default: none, i.e. go-treeshake's defaults)
+//	GOTREESHAKE_STD_SWEEP_LDFLAGS extra -ldflags for both builds, e.g. "-s -w"
+//	GOTREESHAKE_STD_SWEEP_JOBS    parallel packages (default NumCPU/4)
+//	GOTREESHAKE_STD_SWEEP_OUT     report directory (default
+//	                          test/stdsweep/report/<go version>-<goos>_<goarch>/<flags or "default">)
 //
 // Every stripped binary is executed and must behave like the original (same
 // output and exit status). The report lists the size of the blank import
-// (relative to an empty program) before and after go-strip.
+// (relative to an empty program) before and after go-treeshake.
 package stdsweep
 
 import (
@@ -69,22 +70,22 @@ func env(k, def string) string {
 }
 
 func TestStdBlankImports(t *testing.T) {
-	if os.Getenv("GOSTRIP_STD_SWEEP") != "1" {
-		t.Skip("set GOSTRIP_STD_SWEEP=1 to run the standard library sweep")
+	if os.Getenv("GOTREESHAKE_STD_SWEEP") != "1" {
+		t.Skip("set GOTREESHAKE_STD_SWEEP=1 to run the standard library sweep")
 	}
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
 	work := t.TempDir()
-	tool := filepath.Join(work, "go-strip")
-	run(t, root, "go", "build", "-o", tool, "./cmd/go-strip")
+	tool := filepath.Join(work, "go-treeshake")
+	run(t, root, "go", "build", "-o", tool, "./cmd/go-treeshake")
 
 	pkgs := listPackages(t)
-	ldflags := os.Getenv("GOSTRIP_STD_SWEEP_LDFLAGS")
-	flags := strings.Fields(os.Getenv("GOSTRIP_STD_SWEEP_FLAGS")) // default: go-strip's defaults
+	ldflags := os.Getenv("GOTREESHAKE_STD_SWEEP_LDFLAGS")
+	flags := strings.Fields(os.Getenv("GOTREESHAKE_STD_SWEEP_FLAGS")) // default: go-treeshake's defaults
 	jobs := runtime.NumCPU() / 4
-	if v := os.Getenv("GOSTRIP_STD_SWEEP_JOBS"); v != "" {
+	if v := os.Getenv("GOTREESHAKE_STD_SWEEP_JOBS"); v != "" {
 		fmt.Sscan(v, &jobs)
 	}
 	jobs = max(jobs, 1)
@@ -96,7 +97,7 @@ func TestStdBlankImports(t *testing.T) {
 		t.Fatalf("empty program: %v\n%s", err, out)
 	}
 	empty := size(emptyBin)
-	// The same empty program through go-strip: the reference for the
+	// The same empty program through go-treeshake: the reference for the
 	// stripped builds (runtime pruning makes every binary smaller, which
 	// is not the import's overhead).
 	emptyStripped := empty
@@ -108,11 +109,11 @@ func TestStdBlankImports(t *testing.T) {
 		cmd := exec.Command(tool, append(args, ".")...)
 		cmd.Dir = emptyDir
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("go-strip on the empty program: %v\n%s", err, out)
+			t.Fatalf("go-treeshake on the empty program: %v\n%s", err, out)
 		}
 		emptyStripped = size(emptyBin + ".strip")
 	}
-	t.Logf("empty program: %d bytes, through go-strip: %d bytes", empty, emptyStripped)
+	t.Logf("empty program: %d bytes, through go-treeshake: %d bytes", empty, emptyStripped)
 
 	results := make([]Result, len(pkgs))
 	var wg sync.WaitGroup
@@ -134,7 +135,15 @@ func TestStdBlankImports(t *testing.T) {
 	}
 	wg.Wait()
 
-	outDir := env("GOSTRIP_STD_SWEEP_OUT", filepath.Join(root, "test", "stdsweep", "report"))
+	// Reports are kept per toolchain, target and flags:
+	// report/go1.27.5-linux_amd64/default, .../fips-inits, ...
+	label := "default"
+	if len(flags) > 0 || ldflags != "" {
+		label = strings.Trim(strings.NewReplacer("-", "", " ", "_", "=", "", "\"", "").Replace(strings.Join(append(flags, ldflags), " ")), "_")
+		label = strings.ReplaceAll(label, "fipsinits", "fips-inits")
+	}
+	outDir := env("GOTREESHAKE_STD_SWEEP_OUT", filepath.Join(root, "test", "stdsweep", "report",
+		fmt.Sprintf("%s-%s_%s", runtime.Version(), env("GOOS", runtime.GOOS), env("GOARCH", runtime.GOARCH)), label))
 	if err := writeReport(outDir, results, empty, emptyStripped, flags, ldflags); err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +161,7 @@ func TestStdBlankImports(t *testing.T) {
 }
 
 func listPackages(t *testing.T) []string {
-	if v := os.Getenv("GOSTRIP_STD_SWEEP_PKGS"); v != "" {
+	if v := os.Getenv("GOTREESHAKE_STD_SWEEP_PKGS"); v != "" {
 		return strings.Split(v, ",")
 	}
 	out, err := exec.Command("go", "list", "std").Output()
@@ -234,9 +243,9 @@ func measure(work, tool, pkg string, flags []string, ldflags string, empty, empt
 	cmd := exec.Command(tool, args...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
-	os.WriteFile(filepath.Join(dir, "go-strip.log"), out, 0o644)
+	os.WriteFile(filepath.Join(dir, "go-treeshake.log"), out, 0o644)
 	if err != nil {
-		r.Error = "go-strip failed: " + lastLines(string(out), 6)
+		r.Error = "go-treeshake failed: " + lastLines(string(out), 6)
 		return r
 	}
 	if m := reRemoved.FindSubmatch(out); m != nil {
@@ -333,11 +342,11 @@ func writeReport(dir string, rs []Result, empty, emptyStripped int64, flags []st
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Overhead > sorted[j].Overhead })
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Blank import sweep\n\n")
-	fmt.Fprintf(&b, "`import _ \"pkg\"` + `func main() { print(\"hello\") }`, %s %s/%s, go-strip flags `%s`", runtime.Version(), env("GOOS", runtime.GOOS), env("GOARCH", runtime.GOARCH), strings.Join(flags, " "))
+	fmt.Fprintf(&b, "`import _ \"pkg\"` + `func main() { print(\"hello\") }`, %s %s/%s, go-treeshake flags `%s`", runtime.Version(), env("GOOS", runtime.GOOS), env("GOARCH", runtime.GOARCH), strings.Join(flags, " "))
 	if ldflags != "" {
 		fmt.Fprintf(&b, ", ldflags `%s`", ldflags)
 	}
-	fmt.Fprintf(&b, ".\nEmpty program: %d bytes (through go-strip: %d). *Overhead* is the size the import adds to the empty program; *remaining* is what it still adds to the empty program built through go-strip with the same flags; *suppressed* is the share of the overhead removed.\n\n", empty, emptyStripped)
+	fmt.Fprintf(&b, ".\nEmpty program: %d bytes (through go-treeshake: %d). *Overhead* is the size the import adds to the empty program; *remaining* is what it still adds to the empty program built through go-treeshake with the same flags; *suppressed* is the share of the overhead removed.\n\n", empty, emptyStripped)
 	var totO, totR int64
 	n, same, skipped, failed := 0, 0, 0, 0
 	for _, r := range rs {
@@ -355,11 +364,11 @@ func writeReport(dir string, rs []Result, empty, emptyStripped int64, flags []st
 			}
 		}
 	}
-	fmt.Fprintf(&b, "Packages measured: %d (behavior identical: %d), skipped: %d, go-strip errors: %d.\n", n, same, skipped, failed)
+	fmt.Fprintf(&b, "Packages measured: %d (behavior identical: %d), skipped: %d, go-treeshake errors: %d.\n", n, same, skipped, failed)
 	if totO > 0 {
 		fmt.Fprintf(&b, "Sum of overheads: %d -> %d bytes (%.1f%% suppressed).\n\n", totO, totR, 100*float64(totO-totR)/float64(totO))
 	}
-	fmt.Fprintf(&b, "| package | original | go-strip | overhead | remaining | suppressed | inits removed | behavior |\n|---|---:|---:|---:|---:|---:|---:|---|\n")
+	fmt.Fprintf(&b, "| package | original | go-treeshake | overhead | remaining | suppressed | inits removed | behavior |\n|---|---:|---:|---:|---:|---:|---:|---|\n")
 	for _, r := range sorted {
 		switch {
 		case r.Skipped != "":

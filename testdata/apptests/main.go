@@ -1,4 +1,4 @@
-// apptests is a small program with tests, used to exercise `go-strip test`.
+// apptests is a small program with tests, used to exercise `go-treeshake test`.
 package main
 
 import (

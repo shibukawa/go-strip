@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/shibukawa/go-strip/internal/toolchain"
+	"github.com/shibukawa/go-treeshake/internal/toolchain"
 )
 
 func TestImportable(t *testing.T) {
@@ -28,15 +28,15 @@ func TestImportable(t *testing.T) {
 }
 
 // TestEndToEnd strips testdata/hello and checks it still prints the same.
-// Note: go test builds go-strip's test binary, which is used as -toolexec,
+// Note: go test builds go-treeshake's test binary, which is used as -toolexec,
 // so we build the real command first.
 func TestEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
 	}
 	dir := t.TempDir()
-	tool := filepath.Join(dir, "go-strip")
-	if b, err := exec.Command("go", "build", "-o", tool, "../../cmd/go-strip").CombinedOutput(); err != nil {
+	tool := filepath.Join(dir, "go-treeshake")
+	if b, err := exec.Command("go", "build", "-o", tool, "../../cmd/go-treeshake").CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, b)
 	}
 	td, _ := filepath.Abs("../../testdata")

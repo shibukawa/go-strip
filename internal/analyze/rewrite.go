@@ -54,7 +54,7 @@ func rewriteFile(path string, src []byte, units []*unit) ([]byte, error) {
 		if n, ok := added[p.Path()]; ok {
 			return n
 		}
-		n := fmt.Sprintf("_gostrip%d", len(added))
+		n := fmt.Sprintf("_gotreeshake%d", len(added))
 		added[p.Path()] = n
 		return n
 	}
@@ -230,7 +230,7 @@ func respec(vs *ast.ValueSpec, rm map[int]bool, src []byte, off func(token.Pos) 
 var aliasRequests = map[string]map[string]bool{}
 
 // AliasPrefix is prepended to an unexported type name to form its alias.
-const AliasPrefix = "Gostrip_"
+const AliasPrefix = "Gotreeshake_"
 
 // nameable checks that t can be spelled in package from. Unexported named
 // types of other packages are allowed when they are declared at package

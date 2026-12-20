@@ -1,11 +1,15 @@
-# How go-strip works
+# How go-treeshake works
 
 [日本語](design.ja.md) | [README](../README.md)
 
-This document describes how go-strip decides what to remove. For usage see the [README](../README.md);
+This document describes how go-treeshake decides what to remove. For usage see the [README](../README.md);
 for verification methods and results see [verification.md](verification.md). All transformations are
 on by default and can be turned off individually (`-no-fmt`, ...); only `-fips-inits` is opt-in. Below,
 `-template`, `-reflect` and so on are used as the names of the transformations.
+
+The sizes quoted here are illustrative measurements taken during development with Go 1.27.1 on
+linux/amd64. Verified results per Go version (Go 1.27.5, Go 1.28rc1) are in
+[verification.md](verification.md).
 
 ## Overview
 
@@ -35,14 +39,14 @@ go build ──▶ │ -toolexec replaces cmd/link with a       │──▶ com
 ### Why a patched linker
 
 `-ldflags=-dumpdep` only prints the first parent through which each symbol was found (a spanning
-tree), which cannot tell whether a symbol is reachable *only* through initialization. go-strip adds a
+tree), which cannot tell whether a symbol is reachable *only* through initialization. go-treeshake adds a
 few hooks to `cmd/link/internal/ld/deadcode.go` that dump every edge after dead code elimination
 (`internal/toolchain`). The linker is built from your GOROOT with `go build -overlay`, so it always
 matches the toolchain and works for every output format (ELF, PE, Mach-O, wasm). Final binaries are
 linked by the **standard linker** (except with the reflection allowlist, below).
 
 The Go compiler does the same for large side-effect-free map initializers (a weak reference to
-`map.init.N`, `cmd/compile/internal/staticinit`). go-strip generalizes this to initializers of any
+`map.init.N`, `cmd/compile/internal/staticinit`). go-treeshake generalizes this to initializers of any
 type, including function calls, and to `func init`.
 
 ### Deterministic analysis and knowledge
@@ -77,7 +81,7 @@ Deterministic analysis alone is not enough, so the work is split:
   reverted. In practice this catches decoders registered as function values
   (`image.RegisterFormat`), methods reachable through interfaces and reads inside modeled functions.
 
-`go-strip analyze -v` or `-json report.json` show every decision, for example:
+`go-treeshake analyze -v` or `-json report.json` show every decision, for example:
 
 ```
 false syscall: func init #0 (rlimit.go) effects not analyzable: ... system call syscall.RawSyscall6
@@ -90,7 +94,7 @@ Variables that do not appear in the binary at all (the compiler split them into 
 code, and nothing references them) are treated as unused too. FIPS 140 module symbols
 (`STEXTFIPS`, `SNOPTRDATAFIPS`, ...) are recognized as code and data. Unexported types of other
 packages that a rewritten declaration needs are named through an exported alias added next to the type
-(`type Gostrip_littleEndian = littleEndian`).
+(`type Gotreeshake_littleEndian = littleEndian`).
 
 ## Runtime pruning (`-runtime`)
 
@@ -131,7 +135,7 @@ for `GODEBUG`, `GOGC`, `GOMAXPROCS`, `GOMEMLIMIT` and `GOTRACEBACK`. Scanning th
 lazily instead would save a few KB of copying at start-up but no binary size, so it is not done.
 
 Also measured: `-ldflags="-s -w"` (DWARF and symbol table) removes 675 KB (35%) from the empty program
-and combines with go-strip; `-trimpath` changes only 4 KB.
+and combines with go-treeshake; `-trimpath` changes only 4 KB.
 
 ## fmt specialization and the Unicode tables
 
@@ -142,7 +146,7 @@ Measured on hello world:
   (`pow10Tab`). The large Unicode tables (`unicode.Categories`, ...) only come with `unicode.IsUpper`,
   `strings.ToUpper` or `regexp`.
 * What weighs is **fmt + reflect + internal/fmtsort themselves: about 291 KB (12.4% of hello)**
-  (compared with an equivalent program without fmt using `go-strip diff`).
+  (compared with an equivalent program without fmt using `go-treeshake diff`).
 
 fmt's printer handles every verb in one set of functions, so the linker cannot drop just the `%U`
 path. The fmt specialization (`internal/fmtspec`) rewrites calls of the main module into direct
@@ -158,14 +162,14 @@ values, ...) produces byte-identical output. When fmt disappears from the progra
 reflect and the Unicode tables go together: **-13.6%**. When the standard library still uses fmt
 (net/http, flag, ...), the helpers only add code (cli: -5.55% → -5.50%). So by default the rewrite is
 applied only when fmt is expected to disappear entirely (all fmt references in the main module are
-rewritten and no other package imports fmt); go-strip says why when it skips. `-fmt` forces it.
+rewritten and no other package imports fmt); go-treeshake says why when it skips. `-fmt` forces it.
 
 **Sharing the Unicode tables between programs in an external file**: the tables are statically
 initialized `*RangeTable` values (pointer structures with slices) and cannot be moved into a shared
 library as is. A realistic route would combine an overlay that makes `unicode`'s tables pointers
 restored lazily from an mmapped file on first use (callers of `unicode.Is(tbl, r)` unchanged) with a
 serialized format (sorted range arrays) installed at a path such as `/usr/share/go-unicode/<version>.bin`.
-This fits go-strip's overlay mechanism but is only designed and measured, not implemented.
+This fits go-treeshake's overlay mechanism but is only designed and measured, not implemented.
 (`-linkshared` is practically unusable with current Go.)
 
 ## text/template specialization (`-template`)
@@ -189,7 +193,7 @@ When it applies, the identifiers in field and method positions are collected wit
 those names (html/template executes through text/template). Names that do not occur in any template
 become "no such method", but `evalField` is never called with such a name, so behavior is unchanged.
 With a common name such as `.Error` or `.Name` the cost is small, because methods with those names are
-usually kept anyway by ordinary interface calls; `go-strip plan` measures the cost per name
+usually kept anyway by ordinary interface calls; `go-treeshake plan` measures the cost per name
 (`template_name_costs`).
 
 ## Reflection allowlist (`-reflect`)
@@ -224,11 +228,11 @@ computes the types that can reach such a call instead, and makes the linker keep
 Safety nets:
 
 * If a method dropped because of a missing type is called, the runtime stops with
-  `unreachable method called: the method was probably dropped by go-strip's reflection allowlist; add its receiver type to reflect_extra_types ...`
+  `unreachable method called: the method was probably dropped by go-treeshake's reflection allowlist; add its receiver type to reflect_extra_types ...`
   (the message of `runtime.unreachableMethod` is replaced through the overlay).
-* `go-strip reflect-trace ./cmd/app -- args` builds an instrumented binary (reflect's `Method` and
+* `go-treeshake reflect-trace ./cmd/app -- args` builds an instrumented binary (reflect's `Method` and
   `MethodByName` record their receiver type), runs it and adds types missing from the plan to
-  `reflect_extra_types`. `go-strip test` does the same while running your tests.
+  `reflect_extra_types`. `go-treeshake test` does the same while running your tests.
 * The plan lists, per root cause, the types found, whether the result is precise and the forward
   analysis' upper bound (`reflect_triggers`).
 
@@ -256,20 +260,20 @@ not_removable:                # regenerated on every run: why others are kept
     reason: 'encoding/base32.HexEncoding is read by kept initializer (encoding/json/v2: var encodedLenBase32Hex)'
 ```
 
-* `go-strip plan` writes it, `go-strip build -plan go-strip.yaml` follows it. New candidates are
+* `go-treeshake plan` writes it, `go-treeshake build -plan go-treeshake.yaml` follows it. New candidates are
   appended with `remove`; `keep` set by you is preserved. Entries are matched by id, so one file serves
   several targets.
 * `fmt:`, `template:`, `reflect:` and `runtime:` are stored only when chosen explicitly. Precedence:
   flags given on the command line, then the plan, then the defaults.
-* `//go-strip:keep` above a declaration opts it out in your own code.
+* `//go-treeshake:keep` above a declaration opts it out in your own code.
 * `warnings` mark initializers that validate something at start-up: an explicit `panic` in the
   initializer, or a call to a `Must*` helper (`template.Must`, `regexp.MustCompile`, ...). Removing them
   also removes the panic for invalid constants. Incidental panics deep in libraries (negative lengths,
-  ...) are not reported. `go-strip test` adds `verified:` for deterministic initializers once the
+  ...) are not reported. `go-treeshake test` adds `verified:` for deterministic initializers once the
   original program initialized successfully.
 * With the reflection allowlist the plan also has `reflect_extra_types` (types you add) and
   `reflect_triggers` (regenerated).
-* When the template specialization applies, `go-strip plan` measures the extra cost of each kept name
+* When the template specialization applies, `go-treeshake plan` measures the extra cost of each kept name
   by relinking without it (`template_name_costs`; a few hundred bytes of noise come from section alignment).
 
 ## Working on binaries alone (`inspect`, `patch`)
@@ -292,9 +296,9 @@ Without the sources (`internal/binfmt`):
 **Making a file smaller from the binary alone is not possible**: without relocation information code
 and data cannot be moved. `patch` only saves work and allocations at start-up. References encoded as
 32-bit offsets (method tables of type descriptors) are not recovered, so `inspect`'s estimate is for
-diagnosis only. To reduce size, use `go-strip build`. Assembly output (`-S`) is not used: the graph the
+diagnosis only. To reduce size, use `go-treeshake build`. Assembly output (`-S`) is not used: the graph the
 linker builds from the compiler's objects is more precise and simpler to obtain. Run-time profiles are
-used through `GODEBUG=inittrace=1` (`go-strip inittrace`).
+used through `GODEBUG=inittrace=1` (`go-treeshake inittrace`).
 
 ## Safety
 
@@ -317,7 +321,7 @@ used through `GODEBUG=inittrace=1` (`go-strip inittrace`).
 ## Repository layout
 
 ```
-cmd/go-strip          CLI (also the toolexec shim)
+cmd/go-treeshake          CLI (also the toolexec shim)
 internal/toolchain    building the patched linker, running go build
 internal/graph        reachability graph, live / dead variables
 internal/purity       SSA effect analysis and the standard library knowledge base
@@ -328,11 +332,11 @@ internal/reflflow     receiver types of reflective lookups (forward flow + backw
 internal/reflecttrace reflect instrumentation and the run-time error message
 internal/rtprune      runtime pruning (constant-folding hooks of features that cannot be enabled)
 internal/startup      end-of-initialization marker, start-up system calls (strace)
-internal/testrun      go-strip test
+internal/testrun      go-treeshake test
 internal/plan         plan file (YAML)
 internal/binfmt       ELF/PE/Mach-O/wasm reading, inittasks, disassembly, patching
 internal/inittrace    GODEBUG=inittrace=1 summary
-testdata/             programs used for verification (testdata/apptests for go-strip test)
+testdata/             programs used for verification (testdata/apptests for go-treeshake test)
 test/stdsweep/        standard library blank-import sweep and its reports
 scripts/verify.sh     builds and compares outputs on Linux
 scripts/cross.sh      cross-target sizes and wasm runs (Node.js)

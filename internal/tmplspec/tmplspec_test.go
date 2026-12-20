@@ -38,7 +38,7 @@ func TestOverlayAnchor(t *testing.T) {
 		t.Fatal(err)
 	}
 	for p, b := range ov {
-		if strings.HasSuffix(p, "gostrip_methods.go") && !strings.Contains(string(b), `v.MethodByName("Foo")`) {
+		if strings.HasSuffix(p, "gotreeshake_methods.go") && !strings.Contains(string(b), `v.MethodByName("Foo")`) {
 			t.Fatalf("switch not generated:\n%s", b)
 		}
 	}

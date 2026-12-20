@@ -2,7 +2,10 @@
 
 [English](design.md) | [README](../README.ja.md)
 
-このドキュメントは、go-strip が何をどう判断して削っているかの詳細です。使い方は [README](../README.ja.md)、検証の方法と結果は [verification.ja.md](verification.ja.md) を参照してください。各変換は既定で有効で、`-no-fmt` などで個別に止められます（`-fips-inits` だけはオプトイン）。本文中の `-template` や `-reflect` は、それぞれの変換の名前として使っています。
+このドキュメントは、go-treeshake が何をどう判断して削っているかの詳細です。使い方は [README](../README.ja.md)、検証の方法と結果は [verification.ja.md](verification.ja.md) を参照してください。各変換は既定で有効で、`-no-fmt` などで個別に止められます（`-fips-inits` だけはオプトイン）。本文中の `-template` や `-reflect` は、それぞれの変換の名前として使っています。
+
+本文中のサイズは、開発中に Go 1.27.1（linux/amd64）で測った例です。Go のバージョンごとの検証結果（Go 1.27.5、Go 1.28rc1）は
+[verification.ja.md](verification.ja.md) にあります。
 
 ## 全体の流れ
 
@@ -36,7 +39,7 @@ GOROOT のソースから `go build -overlay` でビルドするため、ツー�
 出力形式（ELF/PE/Mach-O/wasm）に依存しません。最終成果物は**標準のリンカ**で作ります。
 
 なお Go コンパイラ自身も、副作用のない大きな map の初期化に限って同じことをしています
-（`map.init.N` への弱い参照。`cmd/compile/internal/staticinit`）。go-strip はこれを
+（`map.init.N` への弱い参照。`cmd/compile/internal/staticinit`）。go-treeshake はこれを
 任意の型・関数呼び出しを含む初期化式と `func init` に一般化したもの、と言えます。
 
 ### 決定論的な部分と「知識」の部分
@@ -68,7 +71,7 @@ GOROOT のソースから `go build -overlay` でビルドするため、ツー�
   関数値として登録されたデコーダ（`image.RegisterFormat`）、interface 経由のメソッド、不透明な関数の中の読み取りなどを
   実際にここで捕まえています（imagedemo で 16 件、httpjson と cli で各 1 件）。
 
-判定理由は `go-strip analyze -v` か `-json report.json` で全件見られます。例:
+判定理由は `go-treeshake analyze -v` か `-json report.json` で全件見られます。例:
 
 ```
 false syscall: func init #0 (rlimit.go) effects not analyzable: ... system call syscall.RawSyscall6
@@ -115,7 +118,7 @@ runtime 自身の `runtime.envs`（起動時に全環境変数を文字列にコ
 `GOMEMLIMIT`、`GOTRACEBACK` を読むために必要です。必要な時だけ生の envp を走査する形にもできますが、サイズは変わらず、
 起動時の数 KB のコピーが減るだけなので、手を入れていません。
 
-ほかに測ったもの: `-ldflags="-s -w"`（DWARF とシンボル表）は空のプログラムで 675KB（35%）減り、go-strip と併用できます。
+ほかに測ったもの: `-ldflags="-s -w"`（DWARF とシンボル表）は空のプログラムで 675KB（35%）減り、go-treeshake と併用できます。
 `-trimpath` は 4KB しか変わりません。
 
 ## fmt の特殊化と Unicode DB について
@@ -126,7 +129,7 @@ runtime 自身の `runtime.envs`（起動時に全環境変数を文字列にコ
   （`fmt.(*fmt).fmtUnicode` → `strconv.IsPrint`）と、runtime の panic で浮動小数を表示する経路（`pow10Tab`）です。
   大きな Unicode 表（`unicode.Categories` など）は、`unicode.IsUpper` / `strings.ToUpper` / `regexp` を使ったときに初めて入ります。
 * 本当に重いのは **fmt + reflect + internal/fmtsort そのもので、約 291KB（hello の 12.4%）** でした
-  （`go-strip diff` で、fmt を使わない同等のプログラムと比べた値）。
+  （`go-treeshake diff` で、fmt を使わない同等のプログラムと比べた値）。
 
 fmt の printer は全 verb を 1 つの関数群で処理するので、リンカは `%U` の経路だけを捨てることができません。
 そこで fmt の特殊化は、メインモジュールの呼び出しのうち次の条件を満たすものを、
@@ -149,7 +152,7 @@ NaN/±Inf/-0/最大値・最小値を含む `testdata/fmtcases` で 1 バイト�
    （`unicode.Is(tbl, r)` の呼び出し側は変えずに、表を遅延ロードされるポインタにする）
 2. 表の直列化形式（ソート済みの範囲配列）を定義し、`/usr/share/go-unicode/<version>.bin` のように配置する
 
-の組み合わせです。go-strip の overlay の仕組みで実装できますが、現時点では測定と設計だけで、実装していません。
+の組み合わせです。go-treeshake の overlay の仕組みで実装できますが、現時点では測定と設計だけで、実装していません。
 （`-linkshared` は現行の Go では事実上使えません。）
 
 ## text/template の特殊化（`-template`）と「MB 単位で太る」問題
@@ -202,8 +205,8 @@ cli では 898KB（18%）がこのせいでした。
 
 * 許可リストの漏れで消えたメソッドが呼ばれると、ランタイムは次のメッセージで止まる
   （`runtime.unreachableMethod` の文言を overlay で差し替え）:
-  `unreachable method called: the method was probably dropped by go-strip's reflection allowlist; add its receiver type to reflect_extra_types ...`
-* `go-strip reflect-trace ./cmd/app -- 引数` は、reflect の `Method`/`MethodByName` に計測を入れたバイナリを作って実行し、
+  `unreachable method called: the method was probably dropped by go-treeshake's reflection allowlist; add its receiver type to reflect_extra_types ...`
+* `go-treeshake reflect-trace ./cmd/app -- 引数` は、reflect の `Method`/`MethodByName` に計測を入れたバイナリを作って実行し、
   実際に引かれた型を記録する。プランの静的結果にない型は `reflect_extra_types` に追記される。
   rpcmiss（`reflect.Value.Set` で登録する例）で、静的に漏れた `*main.Hidden` をこれで補えることを確認済み
   （現在は `Set` もモデル化したので、静的解析だけでも拾える）。
@@ -237,16 +240,16 @@ not_removable:                # 毎回再生成。残した理由の説明
     reason: 'encoding/base32.HexEncoding is read by kept initializer (encoding/json/v2: var encodedLenBase32Hex)'
 ```
 
-* `go-strip plan` で書き出し、`go-strip build -plan go-strip.yaml` でそれに従います。新しく見つかった候補は
+* `go-treeshake plan` で書き出し、`go-treeshake build -plan go-treeshake.yaml` でそれに従います。新しく見つかった候補は
   `remove` で追記し、ユーザーが書いた `keep` は保持します。id で突き合わせるので、複数ターゲットで共用できます。
 * `fmt:` / `template:` / `reflect:` / `runtime:` は、コマンドラインで明示的に選んだときだけプランに保存されます。優先順位は「コマンドラインで明示したフラグ > プランファイル > 既定値」です。
-* 自分のコードでは、宣言の上に `//go-strip:keep` と書けばオプトアウトできます（公式ならビルドコメントで行う部分に相当）。
+* 自分のコードでは、宣言の上に `//go-treeshake:keep` と書けばオプトアウトできます（公式ならビルドコメントで行う部分に相当）。
 * `warnings` は「起動時の検証をしている」初期化子に付きます。初期化子の中で直接 `panic` しているものと、
   `Must*` 系（`template.Must`、`regexp.MustCompile` など）を呼ぶものです。消すと、不正な定数でも
   panic しなくなります。ライブラリ奥深くの偶発的な panic（負の長さなど）は対象外です。
 * 残した側の判断も含めて、すべての決定は `not_removable` に理由付きで残ります。
 * リフレクションの許可リストを使うと、`reflect_extra_types`（手で追加する型）と `reflect_triggers`（毎回再生成）が加わります。
-* `go-strip plan` は（テンプレートの特殊化を適用したとき）、残す名前ごとの追加コストを、名前を 1 つずつ外して
+* `go-treeshake plan` は（テンプレートの特殊化を適用したとき）、残す名前ごとの追加コストを、名前を 1 つずつ外して
   リンクし直した差で測り、`template_name_costs` に書きます（数百バイトのぶれはリンク時の配置揃えによるもの）。
 
 ## バイナリ単体で何ができるか（`inspect` / `patch`）
@@ -265,9 +268,9 @@ not_removable:                # 毎回再生成。残した理由の説明
 
 ただし、**ファイルを小さくするのはバイナリ単体では無理**です。リロケーション情報なしではコードやデータを詰め直せません。
 `patch` で減るのは起動時の仕事とアロケーションだけです。また、型記述子のメソッドテーブルのような 32bit オフセットの参照は
-復元していないので、`inspect` の推定は診断用です（判定には使っていません）。サイズを減らすには `go-strip build` を使います。
+復元していないので、`inspect` の推定は診断用です（判定には使っていません）。サイズを減らすには `go-treeshake build` を使います。
 `.s` 出力は使っていません。コンパイラのオブジェクトをリンカが読んだ後のグラフのほうが、正確で手間も少ないためです。
-実行時プロファイルとしては `GODEBUG=inittrace=1`（`go-strip inittrace`）で効果を確認しています。
+実行時プロファイルとしては `GODEBUG=inittrace=1`（`go-treeshake inittrace`）で効果を確認しています。
 
 ## 安全性と限界
 
@@ -287,7 +290,7 @@ not_removable:                # 毎回再生成。残した理由の説明
 ## レイアウト
 
 ```
-cmd/go-strip          CLI（toolexec のシムを兼ねる）
+cmd/go-treeshake          CLI（toolexec のシムを兼ねる）
 internal/toolchain    パッチ版リンカのビルドと go build の実行
 internal/graph        到達グラフ、live / dead var の判定
 internal/purity       SSA 効果解析と標準ライブラリの知識ベース
@@ -298,8 +301,8 @@ internal/reflflow     リフレクションの受け手の型の解析（前向�
 internal/reflecttrace reflect の計測と、実行時エラーメッセージの差し替え
 internal/startup      init 完了の印と、起動時システムコールの記録・比較（strace）
 internal/rtprune      runtime の削減（有効化できない機能のフックを定数化）
-internal/testrun      go-strip test（テストバイナリでの検証）
-testdata/apptests     go-strip test の検証用（テスト付きの小さなアプリ）
+internal/testrun      go-treeshake test（テストバイナリでの検証）
+testdata/apptests     go-treeshake test の検証用（テスト付きの小さなアプリ）
 internal/plan         プランファイル（YAML）の読み書き
 internal/binfmt       ELF/PE/Mach-O/wasm の読み込み、inittask、逆アセンブル、パッチ
 internal/inittrace    GODEBUG=inittrace=1 の集計

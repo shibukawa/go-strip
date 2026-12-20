@@ -18,7 +18,7 @@ import (
 //
 // This changes run-time behavior only (skipped work, fewer allocations); the
 // file does not get smaller because without relocation information the code
-// and data cannot be moved. Use `go-strip build` for size reduction.
+// and data cannot be moved. Use `go-treeshake build` for size reduction.
 func PatchInit(in, out string, disable []string, log io.Writer) error {
 	b, err := Open(in)
 	if err != nil {

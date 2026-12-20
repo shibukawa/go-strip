@@ -25,7 +25,7 @@
 //
 // The result is the set of receiver types whose methods must be kept. It is
 // an over-approximation in practice but not a proof (unsafe tricks or
-// reflect.Value.Set into fields are not modeled), which is why go-strip lists
+// reflect.Value.Set into fields are not modeled), which is why go-treeshake lists
 // the types in the plan file, lets the user add types, and offers a run-time
 // trace to collect the types actually looked up.
 package reflflow
@@ -100,7 +100,7 @@ type Analyzer struct {
 	// their existing types can be re-sent.
 	recording   bool
 	recorded    []int
-	labels      map[int]string // debugging (GOSTRIP_REFLFLOW_EXPLAIN)
+	labels      map[int]string // debugging (GOTREESHAKE_REFLFLOW_EXPLAIN)
 	reportedEsc map[int]bool
 }
 
@@ -113,7 +113,7 @@ type node struct {
 // New creates an analyzer for prog (which must be built).
 func New(prog *ssa.Program) *Analyzer {
 	a := &Analyzer{prog: prog, vals: map[ssa.Value]int{}, keys: map[string]int{}, impls: map[string][]*ssa.Function{}, done: map[*ssa.Function]bool{}}
-	if os.Getenv("GOSTRIP_REFLFLOW_EXPLAIN") != "" {
+	if os.Getenv("GOTREESHAKE_REFLFLOW_EXPLAIN") != "" {
 		a.labels = map[int]string{}
 	}
 	a.unsafe = a.key("unsafe")
@@ -552,7 +552,7 @@ func (a *Analyzer) escapeLate(k int, t types.Type) bool {
 func (a *Analyzer) reflectReachableFields() bool {
 	changed := false
 	seen := map[int]bool{}
-	whyName := os.Getenv("GOSTRIP_REFLFLOW_WHYESC")
+	whyName := os.Getenv("GOTREESHAKE_REFLFLOW_WHYESC")
 	curRoot := ""
 	var addressable func(t types.Type) // t is memory reachable via a pointer
 	var follow func(t types.Type)      // t is a value; follow its pointers
@@ -1230,7 +1230,7 @@ func (p *prov) sub(v ssa.Value) *prov {
 }
 
 func (p *prov) fallback(v ssa.Value) {
-	if os.Getenv("GOSTRIP_REFLFLOW_EXPLAIN") != "" {
+	if os.Getenv("GOTREESHAKE_REFLFLOW_EXPLAIN") != "" {
 		fn := ""
 		if v.Parent() != nil {
 			fn = v.Parent().String()
