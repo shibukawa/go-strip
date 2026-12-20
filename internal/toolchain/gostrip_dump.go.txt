@@ -1,0 +1,133 @@
+// Code injected by go-strip. Dumps the reachable symbol graph.
+
+package ld
+
+import (
+	"bufio"
+	"os"
+	"strconv"
+	"strings"
+
+	"cmd/link/internal/loader"
+)
+
+var gostripRoots []loader.Sym
+
+// gostripDumpGraph writes the reachable symbol graph to $GOSTRIP_GRAPH.
+//
+//	S <idx> <name> <symkind> <size> <pkg> <flags>   (flags: M = calls reflect Method/MethodByName with a non-constant; R = method kept only because reflection may call any method)
+//	R <from> <to> <reloctype> [weak]
+//	O <idx>   (deadcode root)
+func gostripDumpGraph(d *deadcodePass) {
+	out := os.Getenv("GOSTRIP_GRAPH")
+	if out == "" {
+		return
+	}
+	f, err := os.Create(out)
+	if err != nil {
+		panic(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriterSize(f, 1<<20)
+	defer w.Flush()
+	ldr := d.ldr
+	for _, r := range gostripRoots {
+		w.WriteString("O\t" + strconv.Itoa(int(r)) + "\n")
+	}
+	n := ldr.NSym()
+	for i := 1; i < n; i++ {
+		s := loader.Sym(i)
+		if !ldr.AttrReachable(s) {
+			continue
+		}
+		w.WriteString("S\t")
+		w.WriteString(strconv.Itoa(i))
+		w.WriteByte('\t')
+		w.WriteString(ldr.SymName(s))
+		w.WriteByte('\t')
+		w.WriteString(ldr.SymType(s).String())
+		w.WriteByte('\t')
+		w.WriteString(strconv.FormatInt(ldr.SymSize(s), 10))
+		w.WriteByte('\t')
+		w.WriteString(ldr.SymPkg(s))
+		w.WriteByte('\t')
+		if ldr.IsReflectMethod(s) {
+			w.WriteByte('M')
+		}
+		if gostripReflectOnly[s] {
+			w.WriteByte('R')
+		}
+		w.WriteByte('\n')
+		relocs := ldr.Relocs(s)
+		for j := 0; j < relocs.Count(); j++ {
+			r := relocs.At(j)
+			rs := r.Sym()
+			if rs == 0 || !ldr.AttrReachable(rs) {
+				continue
+			}
+			w.WriteString("R\t")
+			w.WriteString(strconv.Itoa(i))
+			w.WriteByte('\t')
+			w.WriteString(strconv.Itoa(int(rs)))
+			w.WriteByte('\t')
+			w.WriteString(r.Type().String())
+			if r.Weak() {
+				w.WriteString("\tweak")
+			}
+			w.WriteByte('\n')
+		}
+	}
+}
+
+// Reflection allowlist: $GOSTRIP_REFLECT_ALLOW names a file with one type per
+// line ("main.T", "*main.T"). When set, methods kept only because reflection
+// may call any exported method are kept just for these receiver types.
+var (
+	gostripAllowLoaded bool
+	gostripAllow       map[string]bool
+)
+
+func gostripReflectAllowed(d *deadcodePass, m methodref) bool {
+	if !gostripAllowLoaded {
+		gostripAllowLoaded = true
+		if p := os.Getenv("GOSTRIP_REFLECT_ALLOW"); p != "" {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				panic(err)
+			}
+			gostripAllow = map[string]bool{}
+			for _, l := range strings.Split(string(data), "\n") {
+				if l = strings.TrimSpace(l); l != "" {
+					gostripAllow[l] = true
+				}
+			}
+		}
+	}
+	if gostripAllow == nil {
+		return true
+	}
+	return gostripAllow[strings.TrimPrefix(d.ldr.SymName(m.src), "type:")]
+}
+
+// gostripReflectOnly records method implementations marked only because of
+// the reflection fallback (not because of an interface method call).
+var gostripReflectOnly = map[loader.Sym]bool{}
+
+func gostripMarkMethod(d *deadcodePass, m methodref, reflectFallback, byIface bool) bool {
+	byReflect := reflectFallback && gostripReflectAllowed(d, m)
+	relocs := d.ldr.Relocs(m.src)
+	if byReflect && !byIface {
+		for i := 1; i <= 2; i++ { // ifn, tfn
+			if s := relocs.At(m.r + i).Sym(); s != 0 && !d.ldr.AttrReachable(s) {
+				gostripReflectOnly[s] = true
+			}
+		}
+	}
+	if reflectFallback && !byReflect && !byIface {
+		// Excluded by the allowlist: keep the method's type descriptor
+		// so reflection still sees a well-formed method (its code is
+		// gone; calling it reaches runtime.unreachableMethod).
+		d.mark(relocs.At(m.r).Sym(), m.src)
+	}
+	return byReflect || byIface
+}
