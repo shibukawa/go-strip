@@ -60,7 +60,7 @@ func main() {
 
 // Unused package state: the first one is opted out in source.
 //
-// go-strip:keep
+// go-treeshake:keep
 var keptTable = strings.Repeat("abc", 10)
 
 var droppedTable = strings.Repeat("def", 10)

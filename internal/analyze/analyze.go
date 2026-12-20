@@ -20,14 +20,14 @@ import (
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
 
-	"github.com/shibukawa/go-strip/internal/fmtspec"
-	"github.com/shibukawa/go-strip/internal/graph"
-	"github.com/shibukawa/go-strip/internal/purity"
-	"github.com/shibukawa/go-strip/internal/reflecttrace"
-	"github.com/shibukawa/go-strip/internal/reflflow"
-	"github.com/shibukawa/go-strip/internal/rtprune"
-	"github.com/shibukawa/go-strip/internal/tmplspec"
-	"github.com/shibukawa/go-strip/internal/toolchain"
+	"github.com/shibukawa/go-treeshake/internal/fmtspec"
+	"github.com/shibukawa/go-treeshake/internal/graph"
+	"github.com/shibukawa/go-treeshake/internal/purity"
+	"github.com/shibukawa/go-treeshake/internal/reflecttrace"
+	"github.com/shibukawa/go-treeshake/internal/reflflow"
+	"github.com/shibukawa/go-treeshake/internal/rtprune"
+	"github.com/shibukawa/go-treeshake/internal/tmplspec"
+	"github.com/shibukawa/go-treeshake/internal/toolchain"
 )
 
 // Options configures a run.
@@ -51,7 +51,7 @@ type Options struct {
 	SpecializeTemplate bool
 	// TemplateNameCosts measures, for each method name kept by the
 	// template specialization, how many bytes keeping it costs (one extra
-	// link per name). Used by `go-strip plan`.
+	// link per name). Used by `go-treeshake plan`.
 	TemplateNameCosts bool
 	// RuntimePrune removes runtime subsystems the program can never enable
 	// (execution tracer, CPU profiler), proven by the linker graph.
@@ -61,7 +61,7 @@ type Options struct {
 	// GODEBUG=fips140=on/only.
 	FIPSInits bool
 	// OptOut lists unit IDs (Decision.Unit) that must be kept even if
-	// removable. Sources can also opt out with //go-strip:keep.
+	// removable. Sources can also opt out with //go-treeshake:keep.
 	OptOut map[string]bool
 	// ReflectAllowFile is an explicit reflection allowlist for the final
 	// link (see toolchain.Config.ReflectAllow).
@@ -131,6 +131,9 @@ type Report struct {
 
 // Run executes the pipeline.
 func Run(opt Options) (*Report, error) {
+	if err := toolchain.CheckToolchain(); err != nil {
+		return nil, err
+	}
 	if opt.MaxRounds == 0 {
 		opt.MaxRounds = 4
 	}
@@ -559,7 +562,7 @@ func regenerate(removed map[string]*unit, base map[string][]byte, logf func(stri
 			lines = append(lines, d)
 		}
 		sort.Strings(lines)
-		out := append(append([]byte(nil), src...), []byte("\n// Aliases added by go-strip.\n"+strings.Join(lines, "\n")+"\n")...)
+		out := append(append([]byte(nil), src...), []byte("\n// Aliases added by go-treeshake.\n"+strings.Join(lines, "\n")+"\n")...)
 		files[path] = &srcFile{path: path, src: out}
 	}
 	return files, failed, nil
@@ -1272,7 +1275,7 @@ func attributeTriggers(a *reflflow.Analyzer, prog *ssa.Program, roots []*graph.S
 		tr.Precise = true
 		upper := map[string]bool{}
 		for _, rv := range recvs {
-			if e := os.Getenv("GOSTRIP_REFLFLOW_EXPLAIN"); e != "" {
+			if e := os.Getenv("GOTREESHAKE_REFLFLOW_EXPLAIN"); e != "" {
 				a.Explain(rv, e)
 			}
 			for _, t := range a.ReceiverTypes(rv) {

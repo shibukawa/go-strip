@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-// WasmModule is the subset of a WebAssembly module go-strip needs.
+// WasmModule is the subset of a WebAssembly module go-treeshake needs.
 type WasmModule struct {
 	NumImportedFuncs int
 	Funcs            []WasmFunc // defined functions, index = NumImportedFuncs + i

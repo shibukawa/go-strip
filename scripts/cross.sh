@@ -1,19 +1,23 @@
 #!/bin/sh
 # Cross-builds testdata programs for several targets with and without
-# go-strip, reports sizes, and runs the wasm builds under Node.js.
-# Usage: scripts/cross.sh [outdir]
+# go-treeshake, reports sizes, and runs the wasm builds under Node.js.
+# Usage: [GOTREESHAKE_FLAGS="..."] scripts/cross.sh [outdir]
+# GOTREESHAKE_FLAGS defaults to initializer removal only (the setting of the
+# table in docs/verification.md); set it to "" for go-treeshake's defaults.
 root=$(cd "$(dirname "$0")/.." && pwd)
-out=${1:-/tmp/go-strip-cross}
+out=${1:-/tmp/go-treeshake-cross}
 mkdir -p "$out"
-go build -o "$out/go-strip" "$root/cmd/go-strip" || exit 1
+echo "# $(go version), $(uname -sr)"
+go build -o "$out/go-treeshake" "$root/cmd/go-treeshake" || exit 1
 goroot=$(go env GOROOT)
+flags=${GOTREESHAKE_FLAGS--no-fmt -no-template -no-reflect -no-runtime}
 cd "$root/testdata"
 for target in linux/amd64 windows/amd64 darwin/arm64 js/wasm wasip1/wasm; do
 	os=${target%/*}; arch=${target#*/}
 	for p in hello cli imagedemo httpjson tlsdemo; do
 		tag="$p.$os-$arch"
 		GOOS=$os GOARCH=$arch go build -o "$out/$tag.orig" "./$p" || continue
-		GOOS=$os GOARCH=$arch "$out/go-strip" build -o "$out/$tag.strip" -work "$out/work-$tag" "./$p" > "$out/$tag.log" 2>&1 || { echo "FAIL $tag"; tail -5 "$out/$tag.log"; continue; }
+		GOOS=$os GOARCH=$arch "$out/go-treeshake" build $flags -o "$out/$tag.strip" -work "$out/work-$tag" "./$p" > "$out/$tag.log" 2>&1 || { echo "FAIL $tag"; tail -5 "$out/$tag.log"; continue; }
 		o=$(wc -c < "$out/$tag.orig"); s=$(wc -c < "$out/$tag.strip")
 		run=""
 		args=""; [ "$p" = cli ] && args="-name gopher -n 3"

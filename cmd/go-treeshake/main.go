@@ -1,15 +1,15 @@
-// Command go-strip removes package initializers whose results are never used
+// Command go-treeshake removes package initializers whose results are never used
 // by the program, so that the linker can drop the code and data they
 // reference.
 //
 // Usage:
 //
-//	go-strip build [-o out] [-work dir] [-v] [build flags] [packages]
-//	go-strip analyze [flags] [packages]      (like build, but no output)
-//	go-strip inspect binary                  (ELF, PE, Mach-O, wasm)
-//	go-strip diff old new                    (symbol size diff)
-//	go-strip patch -disable pkg.init.0 -o out binary
-//	go-strip inittrace binary [args...]
+//	go-treeshake build [-o out] [-work dir] [-v] [build flags] [packages]
+//	go-treeshake analyze [flags] [packages]      (like build, but no output)
+//	go-treeshake inspect binary                  (ELF, PE, Mach-O, wasm)
+//	go-treeshake diff old new                    (symbol size diff)
+//	go-treeshake patch -disable pkg.init.0 -o out binary
+//	go-treeshake inittrace binary [args...]
 package main
 
 import (
@@ -24,13 +24,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/shibukawa/go-strip/internal/analyze"
-	"github.com/shibukawa/go-strip/internal/binfmt"
-	"github.com/shibukawa/go-strip/internal/inittrace"
-	"github.com/shibukawa/go-strip/internal/plan"
-	"github.com/shibukawa/go-strip/internal/reflecttrace"
-	"github.com/shibukawa/go-strip/internal/testrun"
-	"github.com/shibukawa/go-strip/internal/toolchain"
+	"github.com/shibukawa/go-treeshake/internal/analyze"
+	"github.com/shibukawa/go-treeshake/internal/binfmt"
+	"github.com/shibukawa/go-treeshake/internal/inittrace"
+	"github.com/shibukawa/go-treeshake/internal/plan"
+	"github.com/shibukawa/go-treeshake/internal/reflecttrace"
+	"github.com/shibukawa/go-treeshake/internal/testrun"
+	"github.com/shibukawa/go-treeshake/internal/toolchain"
 )
 
 func main() {
@@ -62,27 +62,28 @@ func main() {
 		usage()
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "go-strip:", err)
+		fmt.Fprintln(os.Stderr, "go-treeshake:", err)
 		os.Exit(1)
 	}
 }
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
-  go-strip build   [-o out] [-work dir] [-rounds n] [-v] [-json report.json] [-exclude p1,p2]
-                   [-no-fmt] [-no-template] [-no-reflect] [-no-runtime] [-fips-inits] [-- go build flags] [packages]
+  go-treeshake build   [-o out] [-work dir] [-rounds n] [-v] [-json report.json] [-exclude p1,p2]
+                   [-no-fmt] [-no-template] [-no-reflect] [-no-runtime] [-fips-inits] [go build flags] [packages]
+                   a drop-in replacement for go build: other flags (-ldflags, -tags, -trimpath, ...) go to go build
                    fmt/template/reflect/runtime are on by default (fmt only when it drops fmt; -fmt forces it)
-  go-strip analyze [same flags]            report only, no output binary
-  go-strip plan    [-plan go-strip.yaml] [same flags]   write/update the plan file (no output binary)
-                   build -plan go-strip.yaml follows it; set "action: keep" to opt out
-  go-strip inspect binary                  list init tasks and init-only data (ELF/PE/Mach-O/wasm)
-  go-strip diff old new                    compare symbol sizes per package
-  go-strip patch -disable sym[,sym] -o out binary   skip init functions at run time (ELF/PE/Mach-O)
-  go-strip inittrace binary [args...]      run with GODEBUG=inittrace=1 and summarize
-  go-strip test [-main .] [-plan go-strip.yaml] [-run regexp] [-startup-args "..."] [go-strip flags] [packages (default ./...)]
+  go-treeshake analyze [same flags]            report only, no output binary
+  go-treeshake plan    [-plan go-treeshake.yaml] [same flags]   write/update the plan file (no output binary)
+                   build -plan go-treeshake.yaml follows it; set "action: keep" to opt out
+  go-treeshake inspect binary                  list init tasks and init-only data (ELF/PE/Mach-O/wasm)
+  go-treeshake diff old new                    compare symbol sizes per package
+  go-treeshake patch -disable sym[,sym] -o out binary   skip init functions at run time (ELF/PE/Mach-O)
+  go-treeshake inittrace binary [args...]      run with GODEBUG=inittrace=1 and summarize
+  go-treeshake test [-main .] [-plan go-treeshake.yaml] [-run regexp] [-startup-args "..."] [go-treeshake flags] [packages (default ./...)]
                    validate the removals decided for -main with the packages' tests (stripped vs original
                    test binaries), trace reflective lookups, compare start-up system calls (strace)
-  go-strip reflect-trace [-plan go-strip.yaml] [build flags] package [-- args...]
+  go-treeshake reflect-trace [-plan go-treeshake.yaml] [build flags] package [-- args...]
                    run an instrumented build and record the receiver types of reflective
                    method lookups; types missed by the static analysis are added to the plan
 
@@ -101,9 +102,13 @@ func runBuild(mode string, args []string) error {
 	reflectAllow := fs.String("reflect-allow", "", "file of receiver types (one per line) whose exported methods reflection may call; restricts the linker's keep-all-methods fallback")
 	planFile := fs.String("plan", "", "plan file (YAML) listing removable initializers; entries with action: keep are not removed")
 	exclude := fs.String("exclude", "", "comma separated package paths (prefix with / suffix) never to modify")
-	fs.Parse(args)
+	ours, goArgs, err := splitArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	fs.Parse(ours)
 	if mode == "plan" && *planFile == "" {
-		*planFile = "go-strip.yaml"
+		*planFile = "go-treeshake.yaml"
 	}
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -118,14 +123,13 @@ func runBuild(mode string, args []string) error {
 		}
 	}
 	spec := sf.resolve(set, pl)
-	rest := fs.Args()
 	var buildArgs, pkgs []string
-	for i := 0; i < len(rest); i++ {
-		a := rest[i]
+	for i := 0; i < len(goArgs); i++ {
+		a := goArgs[i]
 		if strings.HasPrefix(a, "-") {
 			buildArgs = append(buildArgs, a)
-			if (a == "-tags" || a == "-ldflags" || a == "-gcflags") && i+1 < len(rest) {
-				buildArgs = append(buildArgs, rest[i+1])
+			if takesValue(a) && i+1 < len(goArgs) {
+				buildArgs = append(buildArgs, goArgs[i+1])
 				i++
 			}
 			continue
@@ -136,7 +140,7 @@ func runBuild(mode string, args []string) error {
 		pkgs = []string{"."}
 	}
 	if *work == "" {
-		d, err := os.MkdirTemp("", "go-strip-")
+		d, err := os.MkdirTemp("", "go-treeshake-")
 		if err != nil {
 			return err
 		}
@@ -303,7 +307,7 @@ func runInittrace(args []string) error {
 
 func runReflectTrace(args []string) error {
 	fs := flag.NewFlagSet("reflect-trace", flag.ExitOnError)
-	planFile := fs.String("plan", "go-strip.yaml", "plan file to update (reflect_extra_types)")
+	planFile := fs.String("plan", "go-treeshake.yaml", "plan file to update (reflect_extra_types)")
 	keep := fs.String("o", "", "keep the instrumented binary at this path")
 	var progArgs []string
 	for i, a := range args {
@@ -333,7 +337,7 @@ func runReflectTrace(args []string) error {
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp("", "go-strip-trace-")
+	dir, err := os.MkdirTemp("", "go-treeshake-trace-")
 	if err != nil {
 		return err
 	}
@@ -404,7 +408,7 @@ func runReflectTrace(args []string) error {
 		}
 		fmt.Printf("added %d types to reflect_extra_types in %s\n", len(missed), *planFile)
 	} else if pl == nil {
-		fmt.Printf("(no plan file %s: run go-strip plan -reflect first to compare)\n", *planFile)
+		fmt.Printf("(no plan file %s: run go-treeshake plan -reflect first to compare)\n", *planFile)
 	}
 	if runErr != nil {
 		fmt.Printf("note: the program exited with %v\n", runErr)
@@ -438,12 +442,12 @@ func runTest(args []string) error {
 			return err
 		}
 		if pl == nil {
-			return fmt.Errorf("%s: no such plan file (create it with go-strip plan)", *planFile)
+			return fmt.Errorf("%s: no such plan file (create it with go-treeshake plan)", *planFile)
 		}
 	}
 	spec := sf.resolve(set, pl)
 	if *work == "" {
-		d, err := os.MkdirTemp("", "go-strip-test-")
+		d, err := os.MkdirTemp("", "go-treeshake-test-")
 		if err != nil {
 			return err
 		}
@@ -614,4 +618,64 @@ func (f *specFlags) record(set map[string]bool, pl *plan.Plan) {
 	val("template", f.template, f.noTemplate, &pl.Template)
 	val("reflect", f.reflect, f.noReflect, &pl.Reflect)
 	val("runtime", f.runtime, f.noRuntime, &pl.Runtime)
+}
+
+// goValueFlags are go build flags that take a separate value.
+var goValueFlags = map[string]bool{
+	"ldflags": true, "gcflags": true, "asmflags": true, "gccgoflags": true, "tags": true,
+	"mod": true, "modfile": true, "p": true, "pkgdir": true, "installsuffix": true,
+	"buildmode": true, "compiler": true, "pgo": true, "covermode": true, "coverpkg": true,
+	"buildvcs": false, "C": true, "o": true,
+}
+
+func flagName(a string) (name string, hasValue bool) {
+	name = strings.TrimLeft(a, "-")
+	if i := strings.IndexByte(name, '='); i >= 0 {
+		return name[:i], true
+	}
+	return name, false
+}
+
+func takesValue(a string) bool {
+	name, has := flagName(a)
+	return !has && goValueFlags[name]
+}
+
+// splitArgs separates go-treeshake's own flags from go build flags and
+// packages, so that go-treeshake build accepts a go build command line as is:
+//
+//	go-treeshake build -o app -ldflags "-s -w" -tags prod ./cmd/app
+//
+// Everything after "--" goes to go build unchanged.
+func splitArgs(fs *flag.FlagSet, args []string) (ours, goArgs []string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			goArgs = append(goArgs, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			goArgs = append(goArgs, a)
+			continue
+		}
+		name, hasValue := flagName(a)
+		switch name {
+		case "toolexec", "overlay":
+			return nil, nil, fmt.Errorf("-%s is used by go-treeshake itself and cannot be passed to go build", name)
+		}
+		if f := fs.Lookup(name); f != nil {
+			ours = append(ours, a)
+			if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); (!ok || !bf.IsBoolFlag()) && !hasValue && i+1 < len(args) {
+				ours = append(ours, args[i+1])
+				i++
+			}
+			continue
+		}
+		goArgs = append(goArgs, a)
+		if !hasValue && goValueFlags[name] && i+1 < len(args) {
+			goArgs = append(goArgs, args[i+1])
+			i++
+		}
+	}
+	return ours, goArgs, nil
 }

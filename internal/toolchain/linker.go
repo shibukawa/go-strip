@@ -24,7 +24,7 @@ import (
 	"strings"
 )
 
-//go:embed gostrip_dump.go.txt
+//go:embed gotreeshake_dump.go.txt
 var dumpSource string
 
 // Anchors in cmd/link/internal/ld/deadcode.go that the patch hooks into.
@@ -73,7 +73,7 @@ func PatchedLinker() (string, error) {
 	if err != nil {
 		cache = os.TempDir()
 	}
-	dir := filepath.Join(cache, "go-strip", key)
+	dir := filepath.Join(cache, "go-treeshake", key)
 	exe := filepath.Join(dir, "link")
 	if runtime.GOOS == "windows" {
 		exe += ".exe"
@@ -89,8 +89,8 @@ func PatchedLinker() (string, error) {
 	if strings.Count(src, anchorMark) != 1 || strings.Count(src, anchorEnd) != 1 || strings.Count(src, anchorReflect) != 1 {
 		return "", fmt.Errorf("cannot patch %s: anchors not found (unsupported Go version %s?)", deadcodePath, version)
 	}
-	src = strings.Replace(src, anchorMark, anchorMark+"\t\tif parent == 0 {\n\t\t\tgostripRoots = append(gostripRoots, symIdx)\n\t\t}\n", 1)
-	src = strings.Replace(src, anchorEnd, "	if *flagPruneWeakMap {\n		d.mapinitcleanup()\n	}\n	gostripDumpGraph(&d)\n}\n", 1)
+	src = strings.Replace(src, anchorMark, anchorMark+"\t\tif parent == 0 {\n\t\t\tgotreeshakeRoots = append(gotreeshakeRoots, symIdx)\n\t\t}\n", 1)
+	src = strings.Replace(src, anchorEnd, "	if *flagPruneWeakMap {\n		d.mapinitcleanup()\n	}\n	gotreeshakeDumpGraph(&d)\n}\n", 1)
 
 	// Same line, but also record which methods are kept only because of
 	// reflection (the rest of the condition is unchanged).
@@ -98,10 +98,18 @@ func PatchedLinker() (string, error) {
 	if strings.Count(src, reflectLine) != 1 {
 		return "", fmt.Errorf("cannot patch %s: method marking condition changed (unsupported Go version %s?)", deadcodePath, version)
 	}
-	src = strings.Replace(src, reflectLine, "if gostripMarkMethod(&d, m, d.reflectSeen && (m.isExported() || d.dynlink), d.ifaceMethod[m.m] || d.genericIfaceMethod[m.m.name]) {", 1)
+	src = strings.Replace(src, reflectLine, "if gotreeshakeMarkMethod(&d, m, d.reflectSeen && (m.isExported() || d.dynlink), d.ifaceMethod[m.m] || d.genericIfaceMethod[m.m.name]) {", 1)
 
-	patched := filepath.Join(dir, "deadcode.go")
-	dump := filepath.Join(dir, "gostrip_dump.go")
+	// Several go-treeshake processes may build the linker at the same
+	// time (parallel CI jobs, tests): each works in its own directory and
+	// the finished binary is moved into place atomically.
+	work, err := os.MkdirTemp(dir, "build-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(work)
+	patched := filepath.Join(work, "deadcode.go")
+	dump := filepath.Join(work, "gotreeshake_dump.go")
 	if err := os.WriteFile(patched, []byte(src), 0o644); err != nil {
 		return "", err
 	}
@@ -110,14 +118,14 @@ func PatchedLinker() (string, error) {
 	}
 	ov := map[string]map[string]string{"Replace": {
 		deadcodePath: patched,
-		filepath.Join(filepath.Dir(deadcodePath), "gostrip_dump.go"): dump,
+		filepath.Join(filepath.Dir(deadcodePath), "gotreeshake_dump.go"): dump,
 	}}
 	ovData, _ := json.Marshal(ov)
-	ovPath := filepath.Join(dir, "overlay.json")
+	ovPath := filepath.Join(work, "overlay.json")
 	if err := os.WriteFile(ovPath, ovData, 0o644); err != nil {
 		return "", err
 	}
-	tmp := exe + ".tmp"
+	tmp := filepath.Join(work, filepath.Base(exe))
 	cmd := exec.Command("go", "build", "-overlay", ovPath, "-o", tmp, "cmd/link")
 	// The linker must be built for the host, whatever the target is.
 	cmd.Env = append(os.Environ(), "GOOS=", "GOARCH=", "CGO_ENABLED=0", "GOFLAGS=")
@@ -125,5 +133,11 @@ func PatchedLinker() (string, error) {
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("building patched linker: %w", err)
 	}
-	return exe, os.Rename(tmp, exe)
+	if err := os.Rename(tmp, exe); err != nil {
+		if _, statErr := os.Stat(exe); statErr == nil {
+			return exe, nil // another process finished first
+		}
+		return "", err
+	}
+	return exe, nil
 }

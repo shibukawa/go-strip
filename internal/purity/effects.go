@@ -422,7 +422,7 @@ func (fa *funcAnalysis) write(objs locset, what string) {
 			fa.s.WritesFreeVar[o.i] = true
 		case kGlobal:
 			if !fa.s.WritesGlobals[o.g] && debugWrite != "" && strings.Contains(GlobalName(o.g), debugWrite) {
-				fmt.Fprintf(os.Stderr, "go-strip debug: %s writes %s (%s) at %v: %v\n", fa.fn, GlobalName(o.g), what, fa.fn.Prog.Fset.Position(fa.cur.Pos()), fa.cur)
+				fmt.Fprintf(os.Stderr, "go-treeshake debug: %s writes %s (%s) at %v: %v\n", fa.fn, GlobalName(o.g), what, fa.fn.Prog.Fset.Position(fa.cur.Pos()), fa.cur)
 			}
 			fa.s.WritesGlobals[o.g] = true
 		case kUnknown:
@@ -523,9 +523,9 @@ func (fa *funcAnalysis) run() {
 	}
 }
 
-// debugWrite (GOSTRIP_DEBUG_WRITE) prints where writes to matching globals
+// debugWrite (GOTREESHAKE_DEBUG_WRITE) prints where writes to matching globals
 // originate.
-var debugWrite = os.Getenv("GOSTRIP_DEBUG_WRITE")
+var debugWrite = os.Getenv("GOTREESHAKE_DEBUG_WRITE")
 
 func (fa *funcAnalysis) instr(instr ssa.Instruction) {
 	fa.cur = instr

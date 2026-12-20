@@ -1,4 +1,4 @@
-module github.com/shibukawa/go-strip
+module github.com/shibukawa/go-treeshake
 
 go 1.26.0
 

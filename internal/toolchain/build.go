@@ -12,15 +12,15 @@ import (
 
 // Environment variables shared between the driver and the toolexec shim.
 const (
-	envLinker = "GOSTRIP_LINKER" // path of patched linker; enables substitution
-	envNonce  = "GOSTRIP_NONCE"  // forces a relink (defeats the build cache)
-	envGraph  = "GOSTRIP_GRAPH"  // graph output path (read by patched linker)
-	envAllow  = "GOSTRIP_REFLECT_ALLOW"
+	envLinker = "GOTREESHAKE_LINKER" // path of patched linker; enables substitution
+	envNonce  = "GOTREESHAKE_NONCE"  // forces a relink (defeats the build cache)
+	envGraph  = "GOTREESHAKE_GRAPH"  // graph output path (read by patched linker)
+	envAllow  = "GOTREESHAKE_REFLECT_ALLOW"
 )
 
-// Toolexec implements `go-strip toolexec <tool> <args...>`. It is invoked by
+// Toolexec implements `go-treeshake toolexec <tool> <args...>`. It is invoked by
 // the go command for every tool run; it substitutes the patched linker when
-// GOSTRIP_LINKER is set and runs every other tool unchanged.
+// GOTREESHAKE_LINKER is set and runs every other tool unchanged.
 func Toolexec(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("toolexec: missing tool")
@@ -36,7 +36,7 @@ func Toolexec(args []string) error {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("%s go-strip-%s\n", strings.TrimSpace(string(out)), os.Getenv(envNonce))
+			fmt.Printf("%s go-treeshake-%s\n", strings.TrimSpace(string(out)), os.Getenv(envNonce))
 			return nil
 		}
 		tool = os.Getenv(envLinker)

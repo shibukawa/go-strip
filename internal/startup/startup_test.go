@@ -16,7 +16,7 @@ const sample = `100 execve("./prog", ["./prog"], 0x7ffd /* 30 vars */) = 0
 101 fcntl(0, F_GETFL <unfinished ...>
 100 openat(AT_FDCWD, "/etc/localtime", O_RDONLY|O_CLOEXEC) = 3
 101 <... fcntl resumed>)                = 0x2 (flags O_RDWR)
-100 write(2, "go-strip: init done\n", 20) = 20
+100 write(2, "go-treeshake: init done\n", 20) = 20
 100 write(1, "hello\n", 6) = 6
 `
 

@@ -1,4 +1,4 @@
-// Package plan reads and writes the go-strip plan file: the list of every
+// Package plan reads and writes the go-treeshake plan file: the list of every
 // removable initializer found in a program, with a per-entry action. The
 // default action is "remove"; setting "keep" opts an entry out. Entries are
 // merged across runs (and across targets) by their ID.
@@ -13,7 +13,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/shibukawa/go-strip/internal/analyze"
+	"github.com/shibukawa/go-treeshake/internal/analyze"
 )
 
 // Actions.
@@ -43,7 +43,7 @@ type Plan struct {
 	// Initializers are removable units. Edit action to opt out.
 	Initializers []Entry `yaml:"initializers"`
 	// NotRemovable is informational: units touching init-only state that
-	// go-strip decided to keep, with the reason. Regenerated every run.
+	// go-treeshake decided to keep, with the reason. Regenerated every run.
 	NotRemovable []Info `yaml:"not_removable,omitempty"`
 }
 
@@ -53,7 +53,7 @@ type Entry struct {
 	Action   string   `yaml:"action"`
 	File     string   `yaml:"file,omitempty"`
 	Warnings []string `yaml:"warnings,omitempty"`
-	// Verified explains why the warnings do not apply (set by go-strip test).
+	// Verified explains why the warnings do not apply (set by go-treeshake test).
 	Verified string `yaml:"verified,omitempty"`
 	// Targets lists GOOS/GOARCH pairs where the entry was seen.
 	Targets []string `yaml:"targets,omitempty,flow"`
@@ -206,14 +206,14 @@ func contains(xs []string, x string) bool {
 	return false
 }
 
-const header = `# go-strip plan.
+const header = `# go-treeshake plan.
 #
 # Every entry under "initializers" is a package initializer (a package-level
-# var initializer or a func init) that go-strip found to be removable: its
+# var initializer or a func init) that go-treeshake found to be removable: its
 # results are never used and it has no observable side effect as far as the
 # analysis can tell. The default action is "remove". Set action: keep to opt
 # out, e.g. for initializers with a "may panic" warning whose panic you rely
-# on. In your own code you can also write //go-strip:keep above the
+# on. In your own code you can also write //go-treeshake:keep above the
 # declaration.
 #
 # Entries are matched by id and merged across runs and targets; actions you
