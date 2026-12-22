@@ -27,6 +27,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +42,7 @@ type Result struct {
 	Reasons    []string // why the rewrite is not applicable
 	Sources    []string // template sources found
 	Names      []string // identifiers used in field/method position
+	Notes      []string // approximations made (upper bounds, skipped files)
 	Overlay    map[string][]byte
 }
 
@@ -103,6 +105,11 @@ func Analyze(pkgs []*packages.Package, reachable Reachable, goroot string) *Resu
 			ok = true
 		}
 		if !ok {
+			if src.optional {
+				a.res.Notes = append(a.res.Notes, fmt.Sprintf("%s: skipped, not a template (%v)", src.where, lastErr))
+				a.res.Sources = slices.DeleteFunc(a.res.Sources, func(w string) bool { return w == src.where })
+				continue
+			}
 			a.res.Reasons = append(a.res.Reasons, fmt.Sprintf("%s: cannot parse template: %v", src.where, lastErr))
 		}
 	}
@@ -127,6 +134,23 @@ func Analyze(pkgs []*packages.Package, reachable Reachable, goroot string) *Resu
 
 type source struct {
 	name, text, where string
+	// optional: selected only by a non-constant ParseFS pattern. If it
+	// is not a template, ParseFS fails on it and it defines nothing, so it
+	// is skipped instead of making the rewrite inapplicable.
+	optional bool
+}
+
+// addSource records a template source once (the same embedded file may be
+// selected by several ParseFS calls).
+func (a *analyzer) addSource(s source) {
+	for i, o := range a.srcs {
+		if o.where == s.where {
+			a.srcs[i].optional = o.optional && s.optional
+			return
+		}
+	}
+	a.srcs = append(a.srcs, s)
+	a.res.Sources = append(a.res.Sources, s.where)
 }
 
 type analyzer struct {
@@ -186,11 +210,10 @@ func (a *analyzer) file(p *packages.Package, f *ast.File) {
 			}
 			text, where, ok := a.stringValue(p, f, call.Args[0])
 			if !ok {
-				a.bail(p, call.Args[0].Pos(), "template text is not known at build time")
+				a.bail(p, call.Args[0].Pos(), "template text %s is not known at build time", types.ExprString(call.Args[0]))
 				return true
 			}
-			a.srcs = append(a.srcs, source{name: where, text: text, where: where})
-			a.res.Sources = append(a.res.Sources, where)
+			a.addSource(source{name: where, text: text, where: where})
 		case "ParseFS":
 			a.parseFS(p, f, call)
 		case "Delims":
@@ -200,7 +223,7 @@ func (a *analyzer) file(p *packages.Package, f *ast.File) {
 			l, _, ok1 := a.stringValue(p, f, call.Args[0])
 			r, _, ok2 := a.stringValue(p, f, call.Args[1])
 			if !ok1 || !ok2 {
-				a.bail(p, call.Pos(), "Delims with non-constant arguments")
+				a.bail(p, call.Pos(), "Delims with non-constant arguments (%s, %s)", types.ExprString(call.Args[0]), types.ExprString(call.Args[1]))
 				return true
 			}
 			a.delims = append(a.delims, [2]string{l, r})
@@ -326,43 +349,87 @@ func (a *analyzer) parseFS(p *packages.Package, f *ast.File, call *ast.CallExpr)
 		v, _ = p.TypesInfo.Uses[id].(*types.Var)
 	}
 	if v == nil {
-		a.bail(p, call.Args[0].Pos(), "ParseFS file system is not an embed.FS variable")
+		a.bail(p, call.Args[0].Pos(), "ParseFS file system %s is not an embed.FS variable", types.ExprString(call.Args[0]))
 		return
 	}
 	files, dir, ok := embedFiles(p, v)
 	if !ok || assignedElsewhere(p, v) {
-		a.bail(p, call.Args[0].Pos(), "ParseFS file system is not an embed.FS variable")
+		a.bail(p, call.Args[0].Pos(), "ParseFS file system %s is not an embed.FS variable that is never reassigned", v.Name())
 		return
 	}
-	var pats []string
+	// Each pattern selects files by glob. A pattern that is not known at
+	// build time selects any file of the embed.FS (whose contents are fixed
+	// at build time) whose path starts with the pattern's constant prefix
+	// (pfx + x), which is an upper bound: extra files only add names.
+	type sel struct {
+		glob   string // constant pattern
+		prefix string // upper bound: any file with this prefix
+		dyn    bool
+	}
+	var sels []sel
 	for _, arg := range call.Args[1:] {
-		s, _, ok := a.stringValue(p, f, arg)
-		if !ok {
-			a.bail(p, arg.Pos(), "ParseFS pattern is not constant")
-			return
+		if s, _, ok := a.stringValue(p, f, arg); ok {
+			sels = append(sels, sel{glob: s})
+			continue
 		}
-		pats = append(pats, s)
+		pfx := constPrefix(p, arg)
+		sels = append(sels, sel{prefix: pfx, dyn: true})
+		what := types.ExprString(arg)
+		if pfx != "" {
+			what += fmt.Sprintf(" (prefix %q)", pfx)
+		}
+		a.res.Notes = append(a.res.Notes, fmt.Sprintf("%s: ParseFS pattern %s is not constant; using every matching file embedded in %s as an upper bound", p.Fset.Position(arg.Pos()), what, v.Name()))
 	}
 	n := 0
 	for _, file := range files {
-		for _, pat := range pats {
-			if m, _ := path.Match(pat, file); m {
-				data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(file)))
-				if err != nil {
-					a.bail(p, call.Pos(), "%v", err)
-					return
-				}
-				where := filepath.Join(dir, file)
-				a.srcs = append(a.srcs, source{name: path.Base(file), text: string(data), where: where})
-				a.res.Sources = append(a.res.Sources, where)
-				n++
-				break
+		byConst, byDyn := false, false
+		for _, s := range sels {
+			if s.dyn {
+				byDyn = byDyn || strings.HasPrefix(file, s.prefix)
+			} else if m, _ := path.Match(s.glob, file); m {
+				byConst = true
 			}
 		}
+		if !byConst && !byDyn {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(file)))
+		if err != nil {
+			a.bail(p, call.Pos(), "%v", err)
+			return
+		}
+		where := filepath.Join(dir, file)
+		a.addSource(source{name: path.Base(file), text: string(data), where: where, optional: !byConst})
+		n++
 	}
 	if n == 0 {
-		a.bail(p, call.Pos(), "ParseFS patterns match no embedded file")
+		dyn := false
+		for _, s := range sels {
+			dyn = dyn || s.dyn
+		}
+		if !dyn {
+			a.bail(p, call.Pos(), "ParseFS patterns match no embedded file")
+		}
 	}
+}
+
+// constPrefix returns the constant leading part of a string expression built
+// with +, such as "templates/" + name. path.Join is not used: it cleans "..",
+// so its result need not start with its first argument.
+func constPrefix(p *packages.Package, e ast.Expr) string {
+	if tv, ok := p.TypesInfo.Types[e]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+		return constant.StringVal(tv.Value)
+	}
+	be, ok := ast.Unparen(e).(*ast.BinaryExpr)
+	if !ok || be.Op != token.ADD {
+		return ""
+	}
+	pfx := constPrefix(p, be.X)
+	// A glob metacharacter in the prefix would not match literally.
+	if i := strings.IndexAny(pfx, "*?[\\"); i >= 0 {
+		pfx = pfx[:i]
+	}
+	return pfx
 }
 
 // assignedElsewhere reports whether v is assigned after declaration.

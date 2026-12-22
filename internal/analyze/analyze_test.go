@@ -1,6 +1,9 @@
 package analyze
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -59,6 +62,44 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("expected >5%% reduction: %d -> %d", fileSize(orig), fileSize(out))
 	}
 	_ = io.Discard
+}
+
+// TestLinknamePush: the initializer of a variable that is pushed to another
+// package with //go:linkname is kept, although no Go code of its own package
+// reads it (purego's fakecgo gives runtime and syscall their cgo hooks so).
+func TestLinknamePush(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	dir := t.TempDir()
+	tool := filepath.Join(dir, "go-treeshake"+exeSuffix)
+	if b, err := exec.Command("go", "build", "-o", tool, "../../cmd/go-treeshake").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, b)
+	}
+	td, _ := filepath.Abs("../../testdata")
+	out := filepath.Join(dir, "linkname"+exeSuffix)
+	cmd := exec.Command(tool, "build", "-o", out, "-work", filepath.Join(dir, "work"), "./linkname")
+	cmd.Dir = td
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, b)
+	}
+	b, err := exec.Command(out).CombinedOutput()
+	if err != nil || string(b) != "provided: 42\n" {
+		t.Fatalf("output %q, %v", b, err)
+	}
+}
+
+// TestLinknameLocals: every form of the directive names a local symbol.
+func TestLinknameLocals(t *testing.T) {
+	src := "package p\n\nimport _ \"unsafe\"\n\n//go:linkname a runtime.a\nvar a int\n\n//go:linkname b\nvar b int\n\n// go:linkname c x.c\nvar c int\n"
+	f, err := parser.ParseFile(token.NewFileSet(), "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := linknameLocals([]*ast.File{f})
+	if !got["a"] || !got["b"] || got["c"] || len(got) != 2 {
+		t.Fatalf("linknameLocals = %v", got)
+	}
 }
 
 // TestDefaultFIPSMode: a program built to run in FIPS 140 mode by default is

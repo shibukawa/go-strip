@@ -16,7 +16,7 @@ pct() { awk -v o="$1" -v s="$2" 'BEGIN { printf "%6.2f", 100*(s-o)/o }'; }
 go build -o "$out/go-treeshake$exe" "$root/cmd/go-treeshake"
 cd "$root/testdata"
 status=0
-for pv in hello httpjson cli tlsdemo imagedemo fmtcases tmpl tmpldyn rpcdemo rpcmiss hello:fmt cli:fmt fmtcases:fmt cli:template tmpl:template tmpldyn:template rpcdemo:reflect rpcmiss:reflect tmpldyn:reflect hello:runtime rpcdemo:runtime cli:all rpcdemo:all hello:default cli:default rpcdemo:default tmpl:default; do
+for pv in hello linkname httpjson cli tlsdemo imagedemo fmtcases tmpl tmpldyn tmplfs rpcdemo rpcmiss hello:fmt cli:fmt fmtcases:fmt cli:template tmpl:template tmpldyn:template tmplfs:template rpcdemo:reflect rpcmiss:reflect tmpldyn:reflect hello:runtime rpcdemo:runtime cli:all rpcdemo:all hello:default cli:default rpcdemo:default tmpl:default; do
 	# Specializations are on by default: the plain variant turns them all
 	# off (initializer removal only); the others enable one at a time.
 	none="-no-fmt -no-template -no-reflect -no-runtime"

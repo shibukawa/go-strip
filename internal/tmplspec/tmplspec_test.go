@@ -1,10 +1,16 @@
 package tmplspec
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"os/exec"
 	"sort"
 	"strings"
 	"testing"
+
+	"golang.org/x/tools/go/packages"
 )
 
 func TestCollect(t *testing.T) {
@@ -41,5 +47,58 @@ func TestOverlayAnchor(t *testing.T) {
 		if strings.HasSuffix(p, "gotreeshake_methods.go") && !strings.Contains(string(b), `v.MethodByName("Foo")`) {
 			t.Fatalf("switch not generated:\n%s", b)
 		}
+	}
+}
+
+// TestParseFSDynamicPattern: ParseFS over an embed.FS with a pattern computed
+// at run time (path.Join("templates", name), testdata/tmplfs) uses every
+// embedded file as an upper bound and skips files that are not templates.
+func TestParseFSDynamicPattern(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Skip(err)
+	}
+	cfg := &packages.Config{Mode: packages.LoadAllSyntax, Dir: "../../testdata"}
+	pkgs, err := packages.Load(cfg, "./tmplfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := Analyze(pkgs, nil, strings.TrimSpace(string(out)))
+	if !res.Applicable {
+		t.Fatalf("not applicable: %v", res.Reasons)
+	}
+	if got := strings.Join(res.Names, ","); got != "Image,Name" {
+		t.Errorf("names = %s", got)
+	}
+	if len(res.Sources) != 3 {
+		t.Errorf("sources = %v", res.Sources)
+	}
+	notes := strings.Join(res.Notes, "\n")
+	if !strings.Contains(notes, `path.Join("templates", tmpl) is not constant`) || !strings.Contains(notes, "broken.txt: skipped") {
+		t.Errorf("notes:\n%s", notes)
+	}
+}
+
+func TestConstPrefix(t *testing.T) {
+	src := "package p\n\nfunc f(x string) {\n\t_ = \"tpl/\" + x\n\t_ = \"a*b/\" + x + \".tmpl\"\n\t_ = x + \"tpl/\"\n}\n"
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
+	if _, err := (&types.Config{}).Check("p", fset, []*ast.File{f}, info); err != nil {
+		t.Fatal(err)
+	}
+	p := &packages.Package{TypesInfo: info}
+	var got []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		if as, ok := n.(*ast.AssignStmt); ok {
+			got = append(got, constPrefix(p, as.Rhs[0]))
+		}
+		return true
+	})
+	if strings.Join(got, "|") != "tpl/|a|" {
+		t.Fatalf("prefixes = %q", got)
 	}
 }

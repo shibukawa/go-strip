@@ -230,8 +230,15 @@ func runBuild(mode string, args []string) error {
 			fmt.Println("    " + n)
 		}
 	} else if len(rep.ReflectRoots) > 0 {
-		fmt.Printf("note: reflection may call any exported method because of %d function(s); the linker keeps all exported methods of types used in interfaces (enabled by default; was it turned off with -no-reflect?):\n", len(rep.ReflectRoots))
+		why := "the reflection allowlist is turned off by -no-reflect"
+		if spec.reflect {
+			why = "the reflection allowlist was not applied, see above"
+		}
+		fmt.Printf("note: reflection may call any exported method because of %d function(s); the linker keeps all exported methods of types used in interfaces (%s):\n", len(rep.ReflectRoots), why)
 		for _, n := range rep.ReflectRoots {
+			if strings.HasPrefix(n, "text/template.") && rep.TemplateSummary != "" && len(rep.TemplateNames) == 0 {
+				n += " (template lookups; removed by the template specialization when it applies, see above)"
+			}
 			fmt.Println("    " + n)
 		}
 		if n := len(rep.ReflectMethodUsers) - len(rep.ReflectRoots); n > 0 {
