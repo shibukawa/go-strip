@@ -21,6 +21,8 @@ go build ──▶ │ -toolexec replaces cmd/link with a       │──▶ com
                                 │
    2. live     = reachable from the roots without going through init functions
       dead var = a package variable that is reachable but not live (only init code touches it)
+                 (never one named by //go:linkname: its linker symbol is the target name, and the
+                 code reading it, such as runtime or syscall for purego's fakecgo hooks, is invisible)
                                 │
    3. effect analysis on SSA per initialization unit (one var initializer / one func init):
       - every global it writes is a dead variable (or known to be harmless)
@@ -197,6 +199,12 @@ name. `-template` therefore examines every reachable way of creating a template 
 
 * `Parse(constant)`, `Parse` of a `//go:embed` string or `[]byte`, `ParseFS(embed.FS, constant patterns)`
   and `Delims(constant, constant)` are understood
+* `ParseFS(embed.FS, pattern)` with a pattern computed at run time (`path.Join("templates", name)`,
+  `testdata/tmplfs`) too: the contents of an embed.FS variable that is never reassigned are fixed at
+  build time, so every embedded file (with `"prefix/" + x`, every file under the prefix) is an upper
+  bound of what the pattern can select. Extra files only add names. A file selected only this way that
+  does not parse as a template is skipped, because `ParseFS` fails on it and defines nothing. Both are
+  printed as `note:`
 * `ParseFiles`, `ParseGlob`, `AddParseTree`, `Parse` of a run-time string, method values of `Parse`,
   ... make it refuse, with the reason (`testdata/tmpldyn`)
 

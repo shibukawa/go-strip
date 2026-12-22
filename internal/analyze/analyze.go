@@ -8,6 +8,7 @@ import (
 	"debug/buildinfo"
 	"encoding/json"
 	"fmt"
+	"go/ast"
 	"go/token"
 	"go/types"
 	"io"
@@ -242,6 +243,9 @@ func Run(opt Options) (*Report, error) {
 			}
 			rep.TemplateSummary = res.Summary()
 			logf("%s", rep.TemplateSummary)
+			for _, n := range res.Notes {
+				logf("  note: %s", n)
+			}
 		}
 	}
 
@@ -734,14 +738,25 @@ func analyzeRound(opt Options, g *graph.Graph, files map[string]*srcFile, dead, 
 	fmt.Fprintf(opt.Log, "round %d: loaded and built SSA in %v\n", round, time.Since(t0).Round(time.Millisecond))
 
 	// Package variables that are not in the binary at all are unused too.
+	//
+	// Except variables named in a //go:linkname directive: their linker
+	// symbol is the linkname target (syscall.cgo_libc_setegid for
+	// purego's fakecgo._cgo_libc_setegid), so they are absent under their
+	// Go name, and the code reading them (runtime, syscall, assembly, the
+	// linker itself) is invisible to the analysis. They are always live.
 	packages.Visit(pkgs, nil, func(p *packages.Package) {
 		lp := linkerPkgPath(p)
 		if !relevant[lp] || p.Types == nil {
 			return
 		}
+		linknamed := linknameLocals(p.Syntax)
 		sc := p.Types.Scope()
 		for _, n := range sc.Names() {
 			if _, ok := sc.Lookup(n).(*types.Var); ok && n != "_" {
+				if linknamed[n] {
+					delete(dead, lp+"."+n)
+					continue
+				}
 				if g.ByName[lp+"."+n] == nil {
 					dead[lp+"."+n] = true
 				}
@@ -1313,7 +1328,7 @@ func reflectAllowlist(opt Options, g *graph.Graph, files map[string]*srcFile, re
 			return true
 		})
 		if a.Exceeded() {
-			rep.ReflectSummary = fmt.Sprintf("reflection allowlist: not applied (the type flow analysis exceeded its budget of %d facts; GOTREESHAKE_REFLFLOW_BUDGET raises it)", reflflow.DefaultBudget)
+			rep.ReflectSummary = fmt.Sprintf("reflection allowlist: not applied (the type flow analysis exceeded its budget of %d facts after %v; GOTREESHAKE_REFLFLOW_BUDGET raises it, at about 70 bytes of memory per fact and proportionally more time)", reflflow.DefaultBudget, time.Since(t0).Round(time.Second))
 			logf("%s", rep.ReflectSummary)
 			return "", nil
 		}
@@ -1575,4 +1590,24 @@ func mayRun(prog *ssa.Program, g *graph.Graph) func(*ssa.Function) bool {
 		}
 	}
 	return func(fn *ssa.Function) bool { return live[fn] }
+}
+
+// linknameLocals returns the local names given in //go:linkname directives
+// of the files (push, pull and same-name forms alike).
+func linknameLocals(files []*ast.File) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range files {
+		for _, cg := range f.Comments {
+			for _, c := range cg.List {
+				rest, ok := strings.CutPrefix(c.Text, "//go:linkname ")
+				if !ok {
+					continue
+				}
+				if fs := strings.Fields(rest); len(fs) > 0 {
+					out[fs[0]] = true
+				}
+			}
+		}
+	}
+	return out
 }

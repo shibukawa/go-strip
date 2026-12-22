@@ -16,6 +16,8 @@ go build ──▶ │ -toolexec で cmd/link をパッチ版に差し替え    
                                    │
    2. live = ルートから「init 関数を経由せずに」到達できるもの
       dead var = 到達はしているが live でないパッケージ変数（init からしか触られていない）
+                 （//go:linkname で名前が付いた変数は除く: リンカシンボル名は linkname 先の名前で、
+                  それを読むコード（purego の fakecgo なら runtime や syscall）は解析から見えない）
                                    │
    3. 初期化単位ごと（var の初期化式 1 つ / func init 1 つ）に SSA 上で副作用解析
       ・書き込むグローバルがすべて dead var（または無害と分かっているもの）
@@ -176,6 +178,10 @@ cli では 898KB（18%）がこのせいでした。
 そこで `-template` は、プログラム中で到達可能なテンプレート生成をすべて調べ、名前を集めます。
 
 * `Parse(定数)`、`Parse(//go:embed の string/[]byte)`、`ParseFS(embed.FS, 定数パターン)`、`Delims(定数, 定数)` は解析できる
+* パターンが実行時に決まる `ParseFS(embed.FS, path.Join("templates", name))`（`tmplfs`）も解析できる。再代入されない
+  embed.FS の中身はビルド時に固定なので、埋め込まれた全ファイル（`"prefix/" + x` ならその prefix 以下）が、パターンが
+  選びうるファイルの上界になる（余分なファイルは名前を増やすだけ）。この経路でだけ選ばれ、テンプレートとして
+  パースできないファイルは、`ParseFS` がそこで失敗して何も定義しないので飛ばす。どちらも `note:` で表示する
 * `ParseFiles`、`ParseGlob`、`AddParseTree`、実行時文字列の `Parse`、`Parse` のメソッド値などが 1 つでもあれば、
   理由を出して適用しない（`tmpldyn` がその例）
 
