@@ -344,6 +344,24 @@ go-treeshake does not do; its static techniques are already covered for Go binar
 are pruned by method name and signature by the linker, and the wasm data section already omits runs
 of zeros.
 
+The other ideas were measured with the graph (go-treeshake output, darwin/arm64; percentages of the
+symbol bytes `bloat` counts):
+
+| idea | hello | cli | httpjson | rpcdemo | bacon |
+|---|---:|---:|---:|---:|---:|
+| identical code folding (same code after masking pc-relative immediates, same relocation targets; with each function's exclusive metadata, function table entry and name) | 0.2% | 1.5% | 2.9% | 1.9% | 3.8% (1.1 MB) |
+| build-time evaluation of initializers (removes init functions and what only they call; what they store stays referenced) | | 1.6% | 1.2% | 11.7% (before the fix below) | 2.9% |
+| methods reachable only through method tables and not in the VTA call graph (x/tools `callgraph/vta`; reflection is not modeled, so an upper bound) | | 2.0% | 4.1% | 2.2% | 3.5% (1.0 MB) |
+
+Folding mostly finds compiler-generated `deferwrap` functions (706 copies of one 112-byte body in bacon)
+and protobuf accessors; it would change function names in tracebacks and `runtime.FuncForPC`. The large
+rpcdemo figure for build-time evaluation was an analysis imprecision instead: `net/rpc: var debug`
+(`template.Must(...Parse(debugText))`) was kept as "writes strconv.ErrSyntax", because the results of a
+call returning `(*NumberNode, error)` were merged, so the node looked like it could point to the error.
+Summaries now record what each result points to directly, per result (`RetParamAt`, `RetGlobalsAt`,
+`RetGlobalsDeepAt`), and what a result reaches only through objects the callee created is represented
+by a fresh object per result holding what the arguments reach. rpcdemo went from -48.6% to -54.0%.
+
 ## Working on binaries alone (`inspect`, `patch`)
 
 Without the sources (`internal/binfmt`):

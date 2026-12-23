@@ -244,3 +244,53 @@ func useSeqW2() {
 func scanInt() int { var n int; fmt.Sscan("12", &n); return n }
 
 func forwardArgs(args ...any) string { return fmt.Sprintf("%v %v", args...) }
+
+// Results of a function with several results are kept apart: of
+// (*node, error), only the error may be errBad.
+var errBad = errors.New("bad")
+
+type tree struct{ fields []string }
+
+func mkTree(s string) (*tree, error) {
+	if s == "" {
+		return nil, errBad
+	}
+	return &tree{}, nil
+}
+
+// wrapTree stores its argument into an object it creates (text/template's
+// newChain): the result does not point to what the argument does.
+type chainT struct {
+	t *tree
+	f []string
+}
+
+func wrapTree(t *tree) *chainT { return &chainT{t: t} }
+
+func (c *chainT) add(s string) { c.f = append(c.f, s) }
+
+func tupleParts() {
+	t, _ := mkTree("x")
+	if t != nil {
+		t.fields = append(t.fields, "a")
+	}
+}
+
+func tupleChain() {
+	t, _ := mkTree("x")
+	c := wrapTree(t)
+	c.add("a")
+}
+
+// The negative cases: a component that is the global, or a result that
+// points into its argument.
+func getGNode() (*node, error) { return gNode, nil }
+
+func tupleGlobal() {
+	n, _ := getGNode()
+	n.v = 1
+}
+
+func passNode(n *node) *node { return n }
+
+func retParamWrite() { passNode(gNode).v = 2 }
