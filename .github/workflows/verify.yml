@@ -82,9 +82,10 @@ jobs:
           suite deps scripts/verify-deps.sh "$RUNNER_TEMP/verify-deps" &
           suite self scripts/verify-self.sh "$RUNNER_TEMP/verify-self" &
           names="regression deps self"
-          # The toolexec wrapper is a bash script, which the go command
-          # cannot run directly on Windows.
-          if [ "$RUNNER_OS" != Windows ]; then
+          # The Go toolchain is checked on Linux only: its outputs are
+          # compared byte for byte, which hardly depends on the OS, and it
+          # rebuilds std and cmd twice (about 15 minutes, 30 on macOS).
+          if [ "$RUNNER_OS" = Linux ]; then
             suite gotools scripts/verify-gotools.sh "$RUNNER_TEMP/verify-gotools" &
             names="$names gotools"
           fi

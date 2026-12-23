@@ -304,7 +304,7 @@ darwin/arm64, Go 1.27.3, default options (sizes without `-s -w`):
 Rebuilding std and cmd: 944 compilations, 176 assemblies and 21 links, all byte-identical; gofmt over
 GOROOT/src, `go list -deps -json std` and vet's findings identical. With `-ldflags="-s -w"`, cmd/compile
 goes from 25,283,842 to 24,196,066 bytes (-4.3%) since the reflection allowlist applies to it (2,483
-receiver types; the type flow analysis exceeded its budget before). The script takes about 3 minutes.
+receiver types; the type flow analysis exceeded its budget before). The script takes about 3 minutes (15 on a CI runner; CI runs it on Linux only).
 
 ## Third-party modules
 
