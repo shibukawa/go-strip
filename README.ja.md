@@ -50,6 +50,30 @@ Go 1.27.5 と Go 1.28rc1 で検証しています。go-treeshake は標準ライ
 （そのツールチェーンで `go install` するか、`go tool` を使えば自動的に満たされます）。初回の実行時に、GOROOT のソースからパッチを当てたリンカをユーザーキャッシュ
 （Linux では `~/.cache/go-treeshake`）に作ります。数秒かかるのは初回だけです。
 
+### Docker のビルドで使う
+
+リリースごとに、バイナリだけを入れたイメージ（静的リンク、linux/amd64 と linux/arm64）を `ghcr.io/shibukawa/go-treeshake` で
+公開しています。マルチステージの Dockerfile のビルドステージにコピーして使います。
+
+```dockerfile
+FROM golang:1.27 AS build
+COPY --from=ghcr.io/shibukawa/go-treeshake:v0.1.2 /go-treeshake /usr/local/bin/go-treeshake
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+# キャッシュのマウントで、go build のキャッシュと go-treeshake のパッチ版リンカをビルド間で再利用する
+RUN --mount=type=cache,target=/root/.cache \
+    CGO_ENABLED=0 go-treeshake build -ldflags="-s -w" -trimpath -o /out/app ./cmd/app
+
+FROM gcr.io/distroless/static-debian12
+COPY --from=build /out/app /app
+ENTRYPOINT ["/app"]
+```
+
+タグ: リリースごとに `vX.Y.Z`（と `X.Y.Z`、`X.Y`）、最新のリリースに `latest`。イメージは Go 1.27 でビルドしているので、Go 1.27 以前の
+ビルドステージで使えます。より新しい Go では、それでビルドしたイメージが公開されるまで、ビルドステージで `go install` を使ってください。
+
 ## 使い方
 
 ### `go build` の代わりに
