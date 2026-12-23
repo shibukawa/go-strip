@@ -284,8 +284,9 @@ shared libraries or plugins), and
   [docs/design.md](docs/design.md#reflection-allowlist--reflect).
 * Run-time behavior is verified on Linux (ELF), WebAssembly (Node.js), and, in CI
   (`.github/workflows/verify.yml`), Windows (PE) and macOS (Mach-O).
-* For very large programs the reflection type flow analysis may exceed its budget
-  (`GOTREESHAKE_REFLFLOW_BUDGET`); the reflection allowlist is then not applied (the rest is).
+* The reflection type flow analysis takes seconds for most programs and minutes for very large ones
+  that need it (3 minutes for a 40 MB program). If it exceeds its budget (`GOTREESHAKE_REFLFLOW_BUDGET`,
+  1e9 facts), the reflection allowlist is not applied (the rest is).
 * Verified with Go 1.27.5 and Go 1.28rc1 (developed with Go 1.27.1). go-treeshake patches the linker and a few runtime and standard
   library files from your GOROOT at exact text anchors, and stops with an error if they changed.
 

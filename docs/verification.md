@@ -174,9 +174,10 @@ Found and fixed with these:
 
 * **Scalability of the reflection type flow.** On bdf's `cmd/docflow` (62 MB) the analysis ran out of memory
   (22 GB). Edges are now deduplicated and, when a newly reached method adds edges, only the new edges get
-  the types their sources already hold. For programs this large it can still exceed its budget (30 million
-  facts, `GOTREESHAKE_REFLFLOW_BUDGET`); the allowlist is then not applied, with the reason, and the build
-  continues (167 s, 8 GB at peak).
+  the types their sources already hold. For programs this large it could still exceed its budget (then 30
+  million facts, `GOTREESHAKE_REFLFLOW_BUDGET`); the allowlist was then not applied, with the reason, and
+  the build continued (167 s, 8 GB at peak). Bit sets and cycle merging later made such programs finish
+  (see [design](design.md#reflection-allowlist--reflect)).
 * **Toolchains downloaded by the go command.** With `toolchain go1.27.4` in go.mod (bacon), GOROOT lies inside the
   module cache, where the go command refuses overlays, so the patched linker could not be built.
   go-treeshake now points GOMODCACHE at a symlink to the same cache and runs that toolchain directly

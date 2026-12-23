@@ -237,7 +237,13 @@ computes the types that can reach such a call instead, and makes the linker keep
    results are tuple-sensitive. reflect itself is modeled, not analyzed (`TypeOf`/`ValueOf` pass types
    through; `Elem`, `Field`, `New`, ... yield the structural closure; `Set` and friends write to the
    cells of the receiver's types). Only functions present in the binary, plus functions they call
-   statically (inlined everywhere), are analyzed.
+   statically (inlined everywhere), are analyzed. Type sets are bit sets, propagated a word at a time,
+   and the nodes of each cycle of flow edges are merged into one before every propagation (they hold
+   the same types at the fixed point); in large programs thousands of nodes hold almost every type
+   (pointers to aggregates whose interface fields reach the shared cells). This made rpcdemo's
+   analysis 7× faster with the same allowlist, and lets it finish for cmd/compile (8.6e7 facts, 8 s)
+   and bacon with `-no-template` (3 min); before, both exceeded the budget of 3e7 facts, then about
+   2 GB as maps. The budget is now 1e9 facts (a fact is about 2 bits).
 3. **Backward provenance.** From the receiver at the lookup site, definitions are walked back through
    `reflect.TypeOf(x)` / `ValueOf(x)` to the `MakeInterface(x)` where the static type of `x` is known,
    through `PointerTo`/`Elem`/`Indirect`, parameters, results and field stores. Where the walk cannot
