@@ -145,6 +145,21 @@ go-treeshake inittrace ./app      # GODEBUG=inittrace=1 の集計（パッケー
 go-treeshake patch -disable unicode.init -o app2 app   # 既存のバイナリで特定の init 関数を飛ばす
 ```
 
+### 何がバイトを残しているか: `go-treeshake bloat`
+
+```
+go-treeshake bloat ./cmd/app                       # go build で作られるプログラム
+go-treeshake bloat -shaken ./cmd/app               # go-treeshake の結果（先に解析を実行）
+go-treeshake bloat -why regexp/syntax ./cmd/app    # あるパッケージ（またはシンボル）がなぜ入っているか
+go-treeshake build -graph app.graph -o app ./cmd/app && go-treeshake bloat -graph app.graph
+```
+
+`bloat` はリンカのシンボルグラフの支配木（dominator tree）を求め、シンボルとパッケージを **retained size**
+（どこからも参照されなくなったときにバイナリから消える量。それを経由しないと届かないものを含む）の順に並べます。
+`-why` は、プログラムのルートからの最短の参照の連鎖、どの連鎖も通るシンボル、参照元を表示します。
+「リフレクションが任意の exported メソッドを呼びうる」ために残っている量も表示します。サイズはリンカのシンボル
+サイズ（コード、データ、関数ごとの pc テーブルと funcdata）で、ヘッダ、シンボルテーブル、デバッグ情報、bss は含みません。
+
 ## GitHub Actions への組み込み
 
 go-treeshake でリリース用バイナリを作る例です。

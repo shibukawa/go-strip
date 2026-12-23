@@ -156,6 +156,22 @@ go-treeshake inittrace ./app      # GODEBUG=inittrace=1 summary: time and alloca
 go-treeshake patch -disable unicode.init -o app2 app   # skip an init function in an existing binary
 ```
 
+### What keeps the bytes: `go-treeshake bloat`
+
+```
+go-treeshake bloat ./cmd/app                       # the program as go build makes it
+go-treeshake bloat -shaken ./cmd/app               # the result of go-treeshake (runs the analysis first)
+go-treeshake bloat -why regexp/syntax ./cmd/app    # why a package (or a symbol) is in the binary
+go-treeshake build -graph app.graph -o app ./cmd/app && go-treeshake bloat -graph app.graph
+```
+
+`bloat` computes the dominator tree of the linker's symbol graph and lists symbols and packages by
+**retained size**: what would leave the binary if nothing referenced them, including everything only
+reachable through them. `-why` prints the shortest chain of references from the program's roots, the
+symbols every chain passes through, and what references it. It also says how much is kept only
+because reflection may call any exported method. Sizes are linker symbol sizes (code, data, and each
+function's pc tables and funcdata); headers, symbol tables, debug information and bss are not counted.
+
 ## GitHub Actions
 
 Build release binaries with go-treeshake:

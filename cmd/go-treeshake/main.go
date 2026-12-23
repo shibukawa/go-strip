@@ -6,6 +6,7 @@
 //
 //	go-treeshake build [-o out] [-work dir] [-v] [build flags] [packages]
 //	go-treeshake analyze [flags] [packages]      (like build, but no output)
+//	go-treeshake bloat [-why sym|pkg] [packages] (what keeps the bytes)
 //	go-treeshake inspect binary                  (ELF, PE, Mach-O, wasm)
 //	go-treeshake diff old new                    (symbol size diff)
 //	go-treeshake patch -disable pkg.init.0 -o out binary
@@ -72,6 +73,8 @@ func main() {
 		err = runReflectTrace(os.Args[2:])
 	case "test":
 		err = runTest(os.Args[2:])
+	case "bloat":
+		err = runBloat(os.Args[2:])
 	default:
 		usage()
 	}
@@ -90,6 +93,10 @@ func usage() {
   go-treeshake analyze [same flags]            report only, no output binary
   go-treeshake plan    [-plan go-treeshake.yaml] [same flags]   write/update the plan file (no output binary)
                    build -plan go-treeshake.yaml follows it; set "action: keep" to opt out
+  go-treeshake bloat   [-top n] [-why sym|pkg] [-shaken] [-graph file] [go-treeshake flags] [go build flags] [packages]
+                   what keeps the bytes in the binary: retained sizes from the dominator tree of the
+                   linker graph, per symbol and per package, and why a symbol or package is kept;
+                   -shaken analyzes the result of go-treeshake (runs the analysis first)
   go-treeshake inspect binary                  list init tasks and init-only data (ELF/PE/Mach-O/wasm)
   go-treeshake diff old new                    compare symbol sizes per package
   go-treeshake patch -disable sym[,sym] -o out binary   skip init functions at run time (ELF/PE/Mach-O)
@@ -112,6 +119,7 @@ func runBuild(mode string, args []string) error {
 	rounds := fs.Int("rounds", 4, "maximum analysis rounds")
 	verbose := fs.Bool("v", false, "print every decision")
 	jsonOut := fs.String("json", "", "write JSON report")
+	graphOut := fs.String("graph", "", "write the linker graph of the final binary (for go-treeshake bloat -graph)")
 	sf := addSpecFlags(fs)
 	reflectAllow := fs.String("reflect-allow", "", "file of receiver types (one per line) whose exported methods reflection may call; restricts the linker's keep-all-methods fallback")
 	planFile := fs.String("plan", "", "plan file (YAML) listing removable initializers; entries with action: keep are not removed")
@@ -137,22 +145,7 @@ func runBuild(mode string, args []string) error {
 		}
 	}
 	spec := sf.resolve(set, pl)
-	var buildArgs, pkgs []string
-	for i := 0; i < len(goArgs); i++ {
-		a := goArgs[i]
-		if strings.HasPrefix(a, "-") {
-			buildArgs = append(buildArgs, a)
-			if takesValue(a) && i+1 < len(goArgs) {
-				buildArgs = append(buildArgs, goArgs[i+1])
-				i++
-			}
-			continue
-		}
-		pkgs = append(pkgs, a)
-	}
-	if len(pkgs) == 0 {
-		pkgs = []string{"."}
-	}
+	buildArgs, pkgs := splitBuildArgs(goArgs)
 	if *work == "" {
 		d, err := os.MkdirTemp("", "go-treeshake-")
 		if err != nil {
@@ -182,6 +175,7 @@ func runBuild(mode string, args []string) error {
 		Log:                os.Stderr,
 		Verbose:            *verbose,
 		DryRun:             mode != "build",
+		GraphOut:           *graphOut,
 		OptOut:             pl.OptOut(),
 		ReflectAllowFile:   *reflectAllow,
 		Reflect:            spec.reflect,
@@ -677,6 +671,27 @@ func takesValue(a string) bool {
 //	go-treeshake build -o app -ldflags "-s -w" -tags prod ./cmd/app
 //
 // Everything after "--" goes to go build unchanged.
+// splitBuildArgs separates go build flags (with their values) from packages
+// (default ".").
+func splitBuildArgs(goArgs []string) (buildArgs, pkgs []string) {
+	for i := 0; i < len(goArgs); i++ {
+		a := goArgs[i]
+		if strings.HasPrefix(a, "-") {
+			buildArgs = append(buildArgs, a)
+			if takesValue(a) && i+1 < len(goArgs) {
+				buildArgs = append(buildArgs, goArgs[i+1])
+				i++
+			}
+			continue
+		}
+		pkgs = append(pkgs, a)
+	}
+	if len(pkgs) == 0 {
+		pkgs = []string{"."}
+	}
+	return buildArgs, pkgs
+}
+
 func splitArgs(fs *flag.FlagSet, args []string) (ours, goArgs []string, err error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
