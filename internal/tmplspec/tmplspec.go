@@ -210,6 +210,9 @@ func (a *analyzer) file(p *packages.Package, f *ast.File) {
 			}
 			text, where, ok := a.stringValue(p, f, call.Args[0])
 			if !ok {
+				if a.readFileSources(p, f, call.Args[0]) {
+					return true
+				}
 				a.bail(p, call.Args[0].Pos(), "template text %s is not known at build time", types.ExprString(call.Args[0]))
 				return true
 			}
@@ -411,6 +414,120 @@ func (a *analyzer) parseFS(p *packages.Package, f *ast.File, call *ast.CallExpr)
 			a.bail(p, call.Pos(), "ParseFS patterns match no embedded file")
 		}
 	}
+}
+
+// readFileSources handles Parse(string(b)) where b is assigned once from
+// fsys.ReadFile(name) or fs.ReadFile(fsys, name) of an embed.FS variable: the
+// template text is one of the embedded files (that file if name is
+// constant, any of them otherwise; a file that is not a template makes Parse
+// fail and define nothing, so it is skipped then).
+func (a *analyzer) readFileSources(p *packages.Package, f *ast.File, e ast.Expr) bool {
+	// string(b)
+	c, ok := ast.Unparen(e).(*ast.CallExpr)
+	if !ok || len(c.Args) != 1 {
+		return false
+	}
+	if tv, ok := p.TypesInfo.Types[c.Fun]; !ok || !tv.IsType() {
+		return false
+	}
+	id, ok := ast.Unparen(c.Args[0]).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	b, ok := p.TypesInfo.Uses[id].(*types.Var)
+	if !ok || b.Parent() == b.Pkg().Scope() {
+		return false
+	}
+	// The single assignment of b.
+	var rhs ast.Expr
+	n := 0
+	ast.Inspect(f, func(nd ast.Node) bool {
+		as, ok := nd.(*ast.AssignStmt)
+		if !ok {
+			if u, ok := nd.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				if x, ok := u.X.(*ast.Ident); ok && p.TypesInfo.ObjectOf(x) == b {
+					n += 2 // address taken: may be written anywhere
+				}
+			}
+			return true
+		}
+		for i, l := range as.Lhs {
+			lid, ok := l.(*ast.Ident)
+			if !ok || p.TypesInfo.ObjectOf(lid) != b {
+				continue
+			}
+			n++
+			if len(as.Rhs) == 1 && i == 0 {
+				rhs = as.Rhs[0]
+			}
+		}
+		return true
+	})
+	if n != 1 || rhs == nil {
+		return false
+	}
+	rc, ok := ast.Unparen(rhs).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	var fsExpr, nameExpr ast.Expr
+	switch fun := rc.Fun.(type) {
+	case *ast.SelectorExpr:
+		obj, _ := p.TypesInfo.Uses[fun.Sel].(*types.Func)
+		if obj == nil || obj.Name() != "ReadFile" || obj.Pkg() == nil {
+			return false
+		}
+		switch obj.Pkg().Path() {
+		case "embed": // fsys.ReadFile(name)
+			if len(rc.Args) != 1 {
+				return false
+			}
+			fsExpr, nameExpr = fun.X, rc.Args[0]
+		case "io/fs": // fs.ReadFile(fsys, name)
+			if len(rc.Args) != 2 {
+				return false
+			}
+			fsExpr, nameExpr = rc.Args[0], rc.Args[1]
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+	fid, ok := ast.Unparen(fsExpr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	v, _ := p.TypesInfo.Uses[fid].(*types.Var)
+	if v == nil {
+		return false
+	}
+	files, dir, ok := embedFiles(p, v)
+	if !ok || assignedElsewhere(p, v) {
+		return false
+	}
+	name, _, constName := a.stringValue(p, f, nameExpr)
+	if !constName {
+		a.res.Notes = append(a.res.Notes, fmt.Sprintf("%s: ReadFile name %s is not constant; using every file embedded in %s as an upper bound", p.Fset.Position(nameExpr.Pos()), types.ExprString(nameExpr), v.Name()))
+	}
+	found := false
+	for _, file := range files {
+		if constName && file != name {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(file)))
+		if err != nil {
+			a.bail(p, rc.Pos(), "%v", err)
+			return true
+		}
+		where := filepath.Join(dir, file)
+		a.addSource(source{name: path.Base(file), text: string(data), where: where, optional: !constName})
+		found = true
+	}
+	if constName && !found {
+		a.bail(p, rc.Pos(), "ReadFile(%s, %q): no such embedded file", v.Name(), name)
+	}
+	return true
 }
 
 // constPrefix returns the constant leading part of a string expression built

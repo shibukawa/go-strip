@@ -234,7 +234,11 @@ func runBuild(mode string, args []string) error {
 		if spec.reflect {
 			why = "the reflection allowlist was not applied, see above"
 		}
-		fmt.Printf("note: reflection may call any exported method because of %d function(s); the linker keeps all exported methods of types used in interfaces (%s):\n", len(rep.ReflectRoots), why)
+		cost := ""
+		if rep.ReflectKeepAllBytes > 0 {
+			cost = fmt.Sprintf("; about %d bytes are kept only for this", rep.ReflectKeepAllBytes)
+		}
+		fmt.Printf("note: reflection may call any exported method because of %d function(s); the linker keeps all exported methods of types used in interfaces (%s%s):\n", len(rep.ReflectRoots), why, cost)
 		for _, n := range rep.ReflectRoots {
 			if strings.HasPrefix(n, "text/template.") && rep.TemplateSummary != "" && len(rep.TemplateNames) == 0 {
 				n += " (template lookups; removed by the template specialization when it applies, see above)"

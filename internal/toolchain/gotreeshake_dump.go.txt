@@ -196,14 +196,10 @@ func gotreeshakeICF(d *deadcodePass) {
 	report := func(n int, size int64, why string) {
 		os.WriteFile(out, []byte(strconv.Itoa(n)+" "+strconv.FormatInt(size, 10)+" "+why+"\n"), 0o644)
 	}
-	// With external linking the copies would need entries of their own in
-	// the symbol table the host linker resolves relocations against.
-	if ctxt.DynlinkingGo() || ctxt.IsExternal() || (ctxt.BuildMode != BuildModeExe && ctxt.BuildMode != BuildModePIE) ||
+	if ctxt.DynlinkingGo() || (ctxt.BuildMode != BuildModeExe && ctxt.BuildMode != BuildModePIE) ||
 		(ctxt.Arch.Family != sys.AMD64 && ctxt.Arch.Family != sys.ARM64) {
 		why := "unsupported-architecture"
 		switch {
-		case ctxt.IsExternal():
-			why = "external-linking"
 		case ctxt.DynlinkingGo() || (ctxt.BuildMode != BuildModeExe && ctxt.BuildMode != BuildModePIE):
 			why = "build-mode"
 		}
@@ -468,4 +464,18 @@ func gotreeshakeICFHash(ldr *loader.Loader, s loader.Sym, buf []byte) (string, [
 	}
 	_ = buf
 	return string(h.Sum(nil)), targets, true
+}
+
+// extreloc wraps the linker's (renamed gotreeshakeExtreloc0): with external
+// linking, a relocation the host linker resolves names a symbol of the
+// symbol table, where a folded copy has no entry; it names the function
+// kept instead, which has the same address.
+func extreloc(ctxt *Link, ldr *loader.Loader, s loader.Sym, r loader.Reloc) (loader.ExtReloc, bool) {
+	rr, ok := gotreeshakeExtreloc0(ctxt, ldr, s, r)
+	if ok {
+		if c, folded := gotreeshakeICFCanon[rr.Xsym]; folded {
+			rr.Xsym = c
+		}
+	}
+	return rr, ok
 }

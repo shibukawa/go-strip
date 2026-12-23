@@ -277,16 +277,16 @@ How each of these is decided is described in [docs/design.md](docs/design.md).
   them when the initializer is deterministic.
 * Identical code folding changes what tracebacks show for the functions folded (their name and lines are
   those of the function kept; the call chain is unchanged) and makes their `reflect.Value.Pointer`
-  equal. It is implemented for amd64 and arm64 executables linked internally (not with external linking, which
-cgo packages outside the standard library or `-linkmode=external` select, nor for wasm, shared libraries
-or plugins), and
+  equal. It is implemented for amd64 and arm64 executables, linked internally or externally (not for wasm,
+shared libraries or plugins), and
   never folds functions of the runtime or the FIPS 140 module. `-no-icf` turns it off.
 * The reflection allowlist combines static analysis with run-time safety nets; see
   [docs/design.md](docs/design.md#reflection-allowlist--reflect).
 * Run-time behavior is verified on Linux (ELF), WebAssembly (Node.js), and, in CI
   (`.github/workflows/verify.yml`), Windows (PE) and macOS (Mach-O).
-* For very large programs the reflection type flow analysis may exceed its budget
-  (`GOTREESHAKE_REFLFLOW_BUDGET`); the reflection allowlist is then not applied (the rest is).
+* The reflection type flow analysis takes seconds for most programs and minutes for very large ones
+  that need it (3 minutes for a 40 MB program). If it exceeds its budget (`GOTREESHAKE_REFLFLOW_BUDGET`,
+  1e9 facts), the reflection allowlist is not applied (the rest is).
 * Verified with Go 1.27.5 and Go 1.28rc1 (developed with Go 1.27.1). go-treeshake patches the linker and a few runtime and standard
   library files from your GOROOT at exact text anchors, and stops with an error if they changed.
 

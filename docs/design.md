@@ -205,6 +205,9 @@ name. `-template` therefore examines every reachable way of creating a template 
   bound of what the pattern can select. Extra files only add names. A file selected only this way that
   does not parse as a template is skipped, because `ParseFS` fails on it and defines nothing. Both are
   printed as `note:`
+* `Parse(string(b))` where `b` is assigned once from `fsys.ReadFile(name)` or `fs.ReadFile(fsys, name)` of
+  such an embed.FS (`testdata/tmplread`): that file if `name` is constant, every embedded file as an
+  upper bound otherwise (files that are not templates are skipped the same way)
 * `ParseFiles`, `ParseGlob`, `AddParseTree`, `Parse` of a run-time string, method values of `Parse`,
   ... make it refuse, with the reason (`testdata/tmpldyn`)
 
@@ -234,7 +237,13 @@ computes the types that can reach such a call instead, and makes the linker keep
    results are tuple-sensitive. reflect itself is modeled, not analyzed (`TypeOf`/`ValueOf` pass types
    through; `Elem`, `Field`, `New`, ... yield the structural closure; `Set` and friends write to the
    cells of the receiver's types). Only functions present in the binary, plus functions they call
-   statically (inlined everywhere), are analyzed.
+   statically (inlined everywhere), are analyzed. Type sets are bit sets, propagated a word at a time,
+   and the nodes of each cycle of flow edges are merged into one before every propagation (they hold
+   the same types at the fixed point); in large programs thousands of nodes hold almost every type
+   (pointers to aggregates whose interface fields reach the shared cells). This made rpcdemo's
+   analysis 7× faster with the same allowlist, and lets it finish for cmd/compile (8.6e7 facts, 8 s)
+   and bacon with `-no-template` (3 min); before, both exceeded the budget of 3e7 facts, then about
+   2 GB as maps. The budget is now 1e9 facts (a fact is about 2 bits).
 3. **Backward provenance.** From the receiver at the lookup site, definitions are walked back through
    `reflect.TypeOf(x)` / `ValueOf(x)` to the `MakeInterface(x)` where the static type of `x` is known,
    through `PointerTo`/`Elem`/`Indirect`, parameters, results and field stores. Where the walk cannot
@@ -276,9 +285,10 @@ one. In the patched linker, at the end of dead code elimination (`gotreeshakeICF
   only change what tracebacks show.
 * **What is excluded.** The runtime and its low-level packages (the linker and the runtime find some of
   their functions by name), the FIPS 140 module and functions it references (its code is checked as
-  linked), special funcIDs, cgo exports. Only amd64 and arm64 executables linked internally (not shared
-  libraries, plugins, dynamic linking; not external linking either, where the host linker resolves
-  relocations against the symbol table, in which the copies have no entry).
+  linked), special funcIDs, cgo exports. Only amd64 and arm64 executables (not shared libraries, plugins,
+  dynamic linking). With external linking, the relocations handed to the host linker name symbols of
+  the symbol table, where the copies have no entry: `extreloc` (cmd/link/internal/ld/data.go) is
+  wrapped to name the function kept instead (same address).
 * **How.** A copy stays reachable and references to it are not rewritten: rewriting means converting
   the referring symbols to external symbols, which loses the flags of the object file (an itab is no
   longer laid out as an itab, a type descriptor no longer in typelinks; the first version did this and

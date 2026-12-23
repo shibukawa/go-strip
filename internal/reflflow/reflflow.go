@@ -33,6 +33,7 @@ package reflflow
 import (
 	"fmt"
 	"go/types"
+	"math/bits"
 	"os"
 	"sort"
 	"strconv"
@@ -63,7 +64,12 @@ type Analyzer struct {
 	types typeutil.Map // types.Type -> int
 	tlist []types.Type
 
-	nodes        []*node
+	nodes []*node
+	// parent is a union-find over nodes: the nodes of a cycle of flow
+	// edges always hold the same types, so they are merged into one
+	// (collapseCycles) and share one *node.
+	parent       []int
+	members      map[int][]int // representative -> other indices sharing its node
 	vals         map[ssa.Value]int
 	keys         map[string]int
 	carrierCache typeutil.Map
@@ -113,7 +119,7 @@ type Analyzer struct {
 }
 
 type node struct {
-	types   map[int]bool
+	types   typeSet
 	out     []int
 	closure []int // targets receiving the structural closure of this node
 	outSet  map[int]bool
@@ -153,8 +159,146 @@ func (a *Analyzer) typeID(t types.Type) int {
 }
 
 func (a *Analyzer) newNode() int {
-	a.nodes = append(a.nodes, &node{types: map[int]bool{}})
+	a.nodes = append(a.nodes, &node{})
+	a.parent = append(a.parent, len(a.nodes)-1)
 	return len(a.nodes) - 1
+}
+
+// find returns the representative of n's merged node.
+func (a *Analyzer) find(n int) int {
+	r := n
+	for a.parent[r] != r {
+		r = a.parent[r]
+	}
+	for a.parent[n] != r {
+		a.parent[n], n = r, a.parent[n]
+	}
+	return r
+}
+
+// collapseCycles merges the strongly connected components of the flow
+// edges (Tarjan's algorithm, iteratively): at the fixed point every node of
+// a cycle holds the same types, so one set suffices.
+func (a *Analyzer) collapseCycles() {
+	n := len(a.nodes)
+	index := make([]int32, n)
+	low := make([]int32, n)
+	onStack := make([]bool, n)
+	for i := range index {
+		index[i] = -1
+	}
+	var stack []int
+	type frame struct{ v, i int }
+	var call []frame
+	next := int32(0)
+	var sccs [][]int
+	for root := 0; root < n; root++ {
+		if a.find(root) != root || index[root] >= 0 {
+			continue
+		}
+		call = append(call[:0], frame{root, 0})
+		index[root], low[root] = next, next
+		next++
+		stack = append(stack, root)
+		onStack[root] = true
+		for len(call) > 0 {
+			f := &call[len(call)-1]
+			out := a.nodes[f.v].out
+			if f.i < len(out) {
+				w := a.find(out[f.i])
+				f.i++
+				if index[w] < 0 {
+					index[w], low[w] = next, next
+					next++
+					stack = append(stack, w)
+					onStack[w] = true
+					call = append(call, frame{w, 0})
+				} else if onStack[w] && index[w] < low[f.v] {
+					low[f.v] = index[w]
+				}
+				continue
+			}
+			v := f.v
+			call = call[:len(call)-1]
+			if len(call) > 0 {
+				if p := call[len(call)-1].v; low[v] < low[p] {
+					low[p] = low[v]
+				}
+			}
+			if low[v] == index[v] {
+				var scc []int
+				for {
+					w := stack[len(stack)-1]
+					stack = stack[:len(stack)-1]
+					onStack[w] = false
+					scc = append(scc, w)
+					if w == v {
+						break
+					}
+				}
+				if len(scc) > 1 {
+					sccs = append(sccs, scc)
+				}
+			}
+		}
+	}
+	for _, scc := range sccs {
+		r := scc[0]
+		for _, m := range scc[1:] {
+			if m < r {
+				r = m
+			}
+		}
+		for _, m := range scc {
+			if m != r {
+				a.merge(m, r)
+			}
+		}
+	}
+}
+
+// merge folds node m into r (both representatives).
+func (a *Analyzer) merge(m, r int) {
+	nm, nr := a.nodes[m], a.nodes[r]
+	a.parent[m] = r
+	if nm == nr {
+		return
+	}
+	a.facts -= nm.types.len() + nr.types.len()
+	nr.types.or(&nm.types)
+	a.facts += nr.types.len() // shared now: counted once
+	for _, to := range nm.out {
+		if nr.outSet == nil {
+			nr.outSet = map[int]bool{}
+		}
+		if !nr.outSet[to] {
+			nr.outSet[to] = true
+			nr.out = append(nr.out, to)
+		}
+	}
+	for _, to := range nm.closure {
+		if nr.closSet == nil {
+			nr.closSet = map[int]bool{}
+		}
+		if !nr.closSet[to] {
+			nr.closSet[to] = true
+			nr.closure = append(nr.closure, to)
+		}
+	}
+	if sites := a.invokes[m]; len(sites) > 0 {
+		a.invokes[r] = append(a.invokes[r], sites...)
+		delete(a.invokes, m)
+	}
+	// Every index of the merged node now shares the representative.
+	if a.members == nil {
+		a.members = map[int][]int{}
+	}
+	moved := append(a.members[m], m)
+	delete(a.members, m)
+	for _, i := range moved {
+		a.nodes[i] = nr
+	}
+	a.members[r] = append(a.members[r], moved...)
 }
 
 func (a *Analyzer) key(k string) int {
@@ -218,7 +362,7 @@ func (a *Analyzer) closureEdge(from, to int) {
 	}
 }
 
-func (a *Analyzer) seed(n int, t types.Type) { a.nodes[n].types[a.typeID(t)] = true }
+func (a *Analyzer) seed(n int, t types.Type) { a.nodes[n].types.add(a.typeID(t)) }
 
 // carrier reports whether values of type t can hold dynamic types.
 func (a *Analyzer) carrier(t types.Type) bool {
@@ -342,18 +486,66 @@ func (a *Analyzer) Run(inBinary func(*ssa.Function) bool) {
 	}
 }
 
-// DefaultBudget is the default limit of derived facts (about 2 GB of
-// memory); GOTREESHAKE_REFLFLOW_BUDGET overrides it.
+// DefaultBudget is the default limit of derived facts. A fact is one bit of
+// a type set (about 2 bits with the work list), so 1e9 facts are about
+// 250 MB; cmd/compile needs 9e7. GOTREESHAKE_REFLFLOW_BUDGET overrides it.
 var DefaultBudget = func() int {
 	if v, err := strconv.Atoi(os.Getenv("GOTREESHAKE_REFLFLOW_BUDGET")); err == nil && v > 0 {
 		return v
 	}
-	return 30_000_000
+	return 1_000_000_000
 }()
 
 // Exceeded reports whether Run stopped because of the budget; its results
 // are then incomplete and must not be used.
 func (a *Analyzer) Exceeded() bool { return a.exceeded }
+
+// Facts is the number of (node, type) facts derived.
+func (a *Analyzer) Facts() int { return a.facts }
+
+// Stats prints the distribution of types per node (debugging).
+func (a *Analyzer) Stats() {
+	seen := map[*node]bool{}
+	type kv struct {
+		n, c int
+	}
+	var big []kv
+	hist := map[int]int{}
+	total := 0
+	reps := 0
+	for i, nd := range a.nodes {
+		if seen[nd] {
+			continue
+		}
+		seen[nd] = true
+		reps++
+		c := nd.types.len()
+		total += c
+		b := 1
+		for b < c {
+			b *= 4
+		}
+		hist[b] += c
+		big = append(big, kv{i, c})
+	}
+	sort.Slice(big, func(i, j int) bool { return big[i].c > big[j].c })
+	fmt.Fprintf(os.Stderr, "reflflow: %d nodes (%d after merging), %d types, %d facts\n", len(a.nodes), reps, len(a.tlist), total)
+	var bs []int
+	for b := range hist {
+		bs = append(bs, b)
+	}
+	sort.Ints(bs)
+	for _, b := range bs {
+		fmt.Fprintf(os.Stderr, "  facts in nodes with <=%d types: %d\n", b, hist[b])
+	}
+	for _, x := range big[:min(15, len(big))] {
+		l := ""
+		if a.labels != nil {
+			l = a.labels[x.n]
+		}
+		fmt.Fprintf(os.Stderr, "  %7d types: node %d %s\n", x.c, x.n, l)
+	}
+}
 
 func allFunctions(prog *ssa.Program) []*ssa.Function {
 	var out []*ssa.Function
@@ -656,7 +848,7 @@ func (a *Analyzer) reflectReachableFields() bool {
 		}
 	}
 	for _, n := range a.reflectArgs {
-		for tid := range a.nodes[n].types {
+		for _, tid := range a.nodes[n].types.items() {
 			if whyName != "" && a.labels != nil {
 				curRoot = a.labels[n] + " holding " + TypeName(a.tlist[tid])
 			}
@@ -872,7 +1064,7 @@ func (a *Analyzer) call(caller *ssa.Function, c *ssa.CallCommon, res ssa.Value) 
 			return
 		}
 		site := &invokeSite{method: c.Method, args: args, res: res, done: map[*ssa.Function]bool{}}
-		rn := a.val(c.Value)
+		rn := a.find(a.val(c.Value))
 		a.invokes[rn] = append(a.invokes[rn], site)
 		if a.recording {
 			a.recorded = append(a.recorded, recordedEdge{rn, rn, 'i'})
@@ -1010,7 +1202,7 @@ func (a *Analyzer) linkSetters() bool {
 		a.linked = map[[2]int]bool{}
 	}
 	for _, st := range a.setters {
-		for t := range a.nodes[st[0]].types {
+		for _, t := range a.nodes[st[0]].types.items() {
 			ty := a.tlist[t]
 			if !a.carrier(ty) {
 				continue
@@ -1117,7 +1309,11 @@ func (a *Analyzer) closureOf(id int) []int {
 // it gained since it was last processed. Interface calls are resolved as
 // receiver types arrive, adding call edges on the fly.
 func (a *Analyzer) propagate() {
-	var delta [][]int
+	a.collapseCycles()
+	// Each node on the work list carries the types it received since it
+	// was last processed (delta); they are sent along its edges word by
+	// word.
+	var delta []*typeSet
 	var in []bool
 	var work []int
 	grow := func() {
@@ -1127,42 +1323,62 @@ func (a *Analyzer) propagate() {
 		}
 	}
 	grow()
-	push := func(n int, ts []int) {
-		grow()
-		delta[n] = append(delta[n], ts...)
-		if !in[n] && len(delta[n]) > 0 {
+	enqueue := func(n int) {
+		if !in[n] {
 			in[n] = true
 			work = append(work, n)
 		}
 	}
-	all := func(n int) []int {
-		out := make([]int, 0, len(a.nodes[n].types))
-		for t := range a.nodes[n].types {
-			out = append(out, t)
+	pushSet := func(n int, ts *typeSet) {
+		grow()
+		n = a.find(n)
+		if delta[n] == nil {
+			delta[n] = &typeSet{}
 		}
-		return out
+		delta[n].or(ts)
+		if delta[n].len() > 0 {
+			enqueue(n)
+		}
+	}
+	pushAll := func(n int) {
+		if a.nodes[n].types.len() > 0 {
+			pushSet(n, &a.nodes[n].types)
+		}
 	}
 	for i := range a.nodes {
-		if len(a.nodes[i].types) > 0 {
-			push(i, all(i))
+		if a.find(i) == i {
+			pushAll(i)
 		}
 	}
 	budget := a.Budget
 	if budget == 0 {
 		budget = DefaultBudget
 	}
-	add := func(to, t int) {
-		dst := a.nodes[to]
-		if dst.types[t] {
+	var fresh typeSet
+	addSet := func(to int, ts *typeSet) {
+		if a.exceeded {
 			return
 		}
-		a.facts++
+		dst := a.nodes[to]
+		k := dst.types.orNew(ts, &fresh)
+		if k == 0 {
+			return
+		}
+		a.facts += k
 		if a.facts > budget {
 			a.exceeded = true
 			return
 		}
-		dst.types[t] = true
-		push(to, []int{t})
+		pushSet(to, &fresh)
+	}
+	var one typeSet
+	add := func(to, t int) {
+		if a.nodes[to].types.has(t) {
+			return
+		}
+		one.clear()
+		one.add(t)
+		addSet(to, &one)
 	}
 	for len(work) > 0 && !a.exceeded {
 		n := work[len(work)-1]
@@ -1170,21 +1386,23 @@ func (a *Analyzer) propagate() {
 		in[n] = false
 		d := delta[n]
 		delta[n] = nil
+		if d == nil {
+			continue
+		}
 		src := a.nodes[n]
 		for _, to := range src.out {
-			for _, t := range d {
-				add(to, t)
-			}
+			addSet(to, d)
 		}
+		ts := d.items()
 		for _, to := range src.closure {
-			for _, t := range d {
+			for _, t := range ts {
 				for _, ct := range a.closureOf(t) {
 					add(to, ct)
 				}
 			}
 		}
 		for _, site := range a.invokes[n] {
-			for _, t := range d {
+			for _, t := range ts {
 				callee := a.methodFor(a.tlist[t], site.method)
 				if callee == nil || site.done[callee] {
 					continue
@@ -1203,11 +1421,9 @@ func (a *Analyzer) propagate() {
 				for _, e := range recorded {
 					switch e.kind {
 					case 'o':
-						for t := range a.nodes[e.from].types {
-							add(e.to, t)
-						}
+						addSet(e.to, &a.nodes[e.from].types)
 					case 'c':
-						for t := range a.nodes[e.from].types {
+						for _, t := range a.nodes[e.from].types.items() {
 							for _, ct := range a.closureOf(t) {
 								add(e.to, ct)
 							}
@@ -1215,20 +1431,104 @@ func (a *Analyzer) propagate() {
 					case 'i':
 						// A new invoke site on an existing node:
 						// its receiver types must reach it.
-						push(e.from, all(e.from))
+						pushAll(e.from)
 					}
 				}
 				for id := before; id < len(a.nodes); id++ {
-					if len(a.nodes[id].types) > 0 {
-						push(id, all(id))
-					}
+					pushAll(id)
 				}
 			}
 		}
 	}
 }
 
-// methodFor returns the concrete method m of dynamic type t, or nil.
+// typeSet is a set of type ids (a bit set: the sets of large programs hold
+// thousands of types, most of them shared by many nodes).
+type typeSet struct {
+	w []uint64
+	n int
+}
+
+func (s *typeSet) has(t int) bool {
+	i := t >> 6
+	return i < len(s.w) && s.w[i]&(1<<(uint(t)&63)) != 0
+}
+
+func (s *typeSet) add(t int) bool {
+	i := t >> 6
+	for len(s.w) <= i {
+		s.w = append(s.w, 0)
+	}
+	b := uint64(1) << (uint(t) & 63)
+	if s.w[i]&b != 0 {
+		return false
+	}
+	s.w[i] |= b
+	s.n++
+	return true
+}
+
+func (s *typeSet) len() int { return s.n }
+
+func (s *typeSet) clear() {
+	clear(s.w)
+	s.n = 0
+}
+
+// items returns the members in increasing order.
+func (s *typeSet) items() []int {
+	out := make([]int, 0, s.n)
+	for i, w := range s.w {
+		for w != 0 {
+			b := bits.TrailingZeros64(w)
+			out = append(out, i<<6|b)
+			w &= w - 1
+		}
+	}
+	return out
+}
+
+// or adds the members of o.
+func (s *typeSet) or(o *typeSet) {
+	for len(s.w) < len(o.w) {
+		s.w = append(s.w, 0)
+	}
+	for i, w := range o.w {
+		if nw := w &^ s.w[i]; nw != 0 {
+			s.w[i] |= nw
+			s.n += bits.OnesCount64(nw)
+		}
+	}
+}
+
+// orNew adds the members of o and sets fresh to those that were new,
+// returning how many.
+func (s *typeSet) orNew(o, fresh *typeSet) int {
+	fresh.w = fresh.w[:0]
+	fresh.n = 0
+	k := 0
+	for i, w := range o.w {
+		var cur uint64
+		if i < len(s.w) {
+			cur = s.w[i]
+		}
+		if nw := w &^ cur; nw != 0 {
+			for len(s.w) <= i {
+				s.w = append(s.w, 0)
+			}
+			s.w[i] |= nw
+			for len(fresh.w) <= i {
+				fresh.w = append(fresh.w, 0)
+			}
+			fresh.w[i] = nw
+			k += bits.OnesCount64(nw)
+		}
+	}
+	s.n += k
+	fresh.n = k
+	return k
+}
+
 func (a *Analyzer) methodFor(t types.Type, m *types.Func) *ssa.Function {
 	if types.IsInterface(t) {
 		return nil
@@ -1315,7 +1615,7 @@ func (p *prov) fallback(v ssa.Value) {
 	}
 	p.precise = false
 	if id, ok := p.a.vals[v]; ok {
-		for t := range p.a.nodes[id].types {
+		for _, t := range p.a.nodes[id].types.items() {
 			p.out[t] = true
 		}
 	}
@@ -1323,7 +1623,7 @@ func (p *prov) fallback(v ssa.Value) {
 
 func (p *prov) addTypesOf(v ssa.Value) {
 	if id, ok := p.a.vals[v]; ok {
-		for t := range p.a.nodes[id].types {
+		for _, t := range p.a.nodes[id].types.items() {
 			p.out[t] = true
 		}
 	}
@@ -1479,7 +1779,7 @@ func (a *Analyzer) ReceiverTypes(v ssa.Value) []types.Type {
 		return nil
 	}
 	var out []types.Type
-	for t := range a.nodes[id].types {
+	for _, t := range a.nodes[id].types.items() {
 		out = append(out, a.tlist[t])
 	}
 	return out
@@ -1502,7 +1802,7 @@ func (a *Analyzer) Explain(v ssa.Value, substr string) {
 		}
 	}
 	var want int = -1
-	for t := range a.nodes[start].types {
+	for _, t := range a.nodes[start].types.items() {
 		if strings.Contains(TypeName(a.tlist[t]), substr) {
 			want = t
 			break
@@ -1535,7 +1835,7 @@ func (a *Analyzer) Explain(v ssa.Value, substr string) {
 			return
 		}
 		for _, p := range rev[n] {
-			if _, seen := prev[p]; !seen && a.nodes[p].types[want] {
+			if _, seen := prev[p]; !seen && a.nodes[p].types.has(want) {
 				prev[p] = n
 				queue = append(queue, p)
 			}
@@ -1545,7 +1845,7 @@ func (a *Analyzer) Explain(v ssa.Value, substr string) {
 
 func anyHas(a *Analyzer, ns []int, t int) bool {
 	for _, n := range ns {
-		if a.nodes[n].types[t] {
+		if a.nodes[n].types.has(t) {
 			return true
 		}
 	}

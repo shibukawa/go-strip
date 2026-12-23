@@ -13,6 +13,7 @@ checked and the results for each Go version. The scripts and tests are part of t
 | standard library sweep | `test/stdsweep` | a blank import of every standard library package: size and behavior |
 | validation with tests | `go-treeshake test`, `testdata/apptests` | production removals applied to test binaries, reflection tracing, start-up system call comparison |
 | third-party modules | `scripts/verify-deps.sh`, `testdata/thirdparty` | cobra, logrus, prometheus, x/text, grpc from the module cache: size, output, module information |
+| the Go toolchain | `scripts/verify-gotools.sh` | cmd/compile, link, asm, gofmt, vet, go built with go-treeshake; std and cmd rebuilt with both and every output compared byte for byte |
 | go-treeshake on itself | `scripts/verify-self.sh` | `go-treeshake test` on its own packages; a go-treeshake built with go-treeshake writes the same plan |
 | all of the above per Go version | `scripts/verify-matrix.sh` | |
 
@@ -174,9 +175,10 @@ Found and fixed with these:
 
 * **Scalability of the reflection type flow.** On bdf's `cmd/docflow` (62 MB) the analysis ran out of memory
   (22 GB). Edges are now deduplicated and, when a newly reached method adds edges, only the new edges get
-  the types their sources already hold. For programs this large it can still exceed its budget (30 million
-  facts, `GOTREESHAKE_REFLFLOW_BUDGET`); the allowlist is then not applied, with the reason, and the build
-  continues (167 s, 8 GB at peak).
+  the types their sources already hold. For programs this large it could still exceed its budget (then 30
+  million facts, `GOTREESHAKE_REFLFLOW_BUDGET`); the allowlist was then not applied, with the reason, and
+  the build continued (167 s, 8 GB at peak). Bit sets and cycle merging later made such programs finish
+  (see [design](design.md#reflection-allowlist--reflect)).
 * **Toolchains downloaded by the go command.** With `toolchain go1.27.4` in go.mod (bacon), GOROOT lies inside the
   module cache, where the go command refuses overlays, so the patched linker could not be built.
   go-treeshake now points GOMODCACHE at a symlink to the same cache and runs that toolchain directly
@@ -279,6 +281,30 @@ Problems found and fixed while building the sweep (on Go 1.27.1):
   `ServeMux.register` became analyzable; expvar went from 6.98 MB to 2.88 MB).
 * **Never worse.** For packages with almost nothing to remove, section alignment sometimes made the
   result a few dozen bytes larger. go-treeshake now writes the original build in that case.
+
+## The Go toolchain
+
+`scripts/verify-gotools.sh` builds the Go toolchain's own commands with go-treeshake and checks them
+against the normal build. The compiler's output is a strict test: std and cmd are rebuilt (`go build
+-a`) through a `-toolexec` wrapper that runs both builds of compile, link and asm on the same arguments
+and compares their outputs byte for byte. gofmt, `go list` and vet are compared on their output (vet
+prints its findings in no fixed order, so they are compared sorted).
+
+darwin/arm64, Go 1.27.3, default options (sizes without `-s -w`):
+
+| command | `go build` | go-treeshake |
+|---|---:|---:|
+| compile | 36,264,130 | 34,910,482 (-3.7%) |
+| link | 9,637,138 | 8,713,794 (-9.6%) |
+| asm | 7,092,178 | 6,839,682 (-3.6%) |
+| gofmt | 4,211,074 | 3,977,106 (-5.6%) |
+| vet | 11,916,466 | 11,455,218 (-3.9%) |
+| go | 22,065,410 | 21,187,922 (-4.0%) |
+
+Rebuilding std and cmd: 944 compilations, 176 assemblies and 21 links, all byte-identical; gofmt over
+GOROOT/src, `go list -deps -json std` and vet's findings identical. With `-ldflags="-s -w"`, cmd/compile
+goes from 25,283,842 to 24,196,066 bytes (-4.3%) since the reflection allowlist applies to it (2,483
+receiver types; the type flow analysis exceeded its budget before). The script takes about 3 minutes (15 on a CI runner; CI runs it on Linux only).
 
 ## Third-party modules
 

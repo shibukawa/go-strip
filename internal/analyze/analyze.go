@@ -131,6 +131,9 @@ type Report struct {
 	// ReflectRoots are the root causes among ReflectMethodUsers; the
 	// others are only present because of the keep-all-methods fallback.
 	ReflectRoots []string `json:"reflect_roots,omitempty"`
+	// ReflectKeepAllBytes estimates what reflection's keep-all-methods
+	// fallback costs when it stays (bytes only it keeps, from the graph).
+	ReflectKeepAllBytes int64 `json:"reflect_keep_all_bytes,omitempty"`
 
 	// state for BuildTest / BuildVariant
 	st *runState
@@ -503,6 +506,9 @@ func Run(opt Options) (*Report, error) {
 			return nil, err
 		}
 		rep.ReflectApplied = true
+	}
+	if !rep.ReflectApplied && len(rep.ReflectRoots) > 0 && lastGraph != nil {
+		rep.ReflectKeepAllBytes = lastGraph.NewRetention().RetainedBy(func(s *graph.Sym) bool { return s.ReflectOnly })
 	}
 	for p := range files {
 		rep.OverlayFiles = append(rep.OverlayFiles, p)
@@ -1352,6 +1358,7 @@ func reflectAllowlist(opt Options, g *graph.Graph, files map[string]*srcFile, re
 	}
 	var allow map[string]bool
 	var ok bool
+	facts := 0
 	for iter := 0; iter < 4; iter++ {
 		keepRecv := map[string]bool{}
 		for t := range allow {
@@ -1372,11 +1379,15 @@ func reflectAllowlist(opt Options, g *graph.Graph, files map[string]*srcFile, re
 			}
 			return true
 		})
+		if a.Exceeded() && os.Getenv("GOTREESHAKE_REFLFLOW_STATS") != "" {
+			a.Stats()
+		}
 		if a.Exceeded() {
-			rep.ReflectSummary = fmt.Sprintf("reflection allowlist: not applied (the type flow analysis exceeded its budget of %d facts after %v; GOTREESHAKE_REFLFLOW_BUDGET raises it, at about 70 bytes of memory per fact and proportionally more time)", reflflow.DefaultBudget, time.Since(t0).Round(time.Second))
+			rep.ReflectSummary = fmt.Sprintf("reflection allowlist: not applied (the type flow analysis exceeded its budget of %d facts after %v; GOTREESHAKE_REFLFLOW_BUDGET raises it, at about 2 bits of memory per fact and proportionally more time)", reflflow.DefaultBudget, time.Since(t0).Round(time.Second))
 			logf("%s", rep.ReflectSummary)
 			return "", nil
 		}
+		facts = a.Facts()
 		var next map[string]bool
 		next, ok = attributeTriggers(a, prog, roots, byName, rep)
 		if sameSet(next, allow) {
@@ -1409,7 +1420,7 @@ func reflectAllowlist(opt Options, g *graph.Graph, files map[string]*srcFile, re
 	if err := os.WriteFile(path, []byte(strings.Join(names, "\n")+"\n"), 0o644); err != nil {
 		return "", err
 	}
-	rep.ReflectSummary = fmt.Sprintf("reflection allowlist: %d receiver types for %d lookup site(s) (%d present as type descriptors; analysis %v)", len(names), nroots, known, time.Since(t0).Round(time.Millisecond))
+	rep.ReflectSummary = fmt.Sprintf("reflection allowlist: %d receiver types for %d lookup site(s) (%d present as type descriptors; analysis %v, %d facts)", len(names), nroots, known, time.Since(t0).Round(time.Millisecond), facts)
 	logf("%s", rep.ReflectSummary)
 	return path, nil
 }

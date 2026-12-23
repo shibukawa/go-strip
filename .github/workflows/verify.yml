@@ -71,7 +71,7 @@ jobs:
         run: go test ./...
       # The three suites are independent; they run at the same time and their
       # logs are printed one after the other.
-      - name: Regression tests, third-party modules, go-treeshake on itself
+      - name: Regression tests, third-party modules, go-treeshake on itself, the Go toolchain
         run: |
           suite() {
             name=$1; shift
@@ -81,9 +81,17 @@ jobs:
           suite regression scripts/verify.sh "$RUNNER_TEMP/verify" &
           suite deps scripts/verify-deps.sh "$RUNNER_TEMP/verify-deps" &
           suite self scripts/verify-self.sh "$RUNNER_TEMP/verify-self" &
+          names="regression deps self"
+          # The Go toolchain is checked on Linux only: its outputs are
+          # compared byte for byte, which hardly depends on the OS, and it
+          # rebuilds std and cmd twice (about 15 minutes, 30 on macOS).
+          if [ "$RUNNER_OS" = Linux ]; then
+            suite gotools scripts/verify-gotools.sh "$RUNNER_TEMP/verify-gotools" &
+            names="$names gotools"
+          fi
           wait
           status=0
-          for name in regression deps self; do
+          for name in $names; do
             echo "::group::$name (exit $(cat "$RUNNER_TEMP/$name.status"))"
             cat "$RUNNER_TEMP/$name.txt"
             echo "::endgroup::"
@@ -108,4 +116,6 @@ jobs:
             ${{ runner.temp }}/verify-deps/*.diff
             ${{ runner.temp }}/verify-self/*.txt
             ${{ runner.temp }}/verify-self/*.diff
+            ${{ runner.temp }}/verify-gotools/*.txt
+            ${{ runner.temp }}/verify-gotools/*.log
           if-no-files-found: ignore

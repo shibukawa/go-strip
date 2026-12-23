@@ -102,3 +102,27 @@ func TestConstPrefix(t *testing.T) {
 		t.Fatalf("prefixes = %q", got)
 	}
 }
+
+// TestReadFileParse: Parse(string(b)) where b comes from ReadFile of an
+// embed.FS (testdata/tmplread), with a constant name and with a name chosen
+// at run time.
+func TestReadFileParse(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Skip(err)
+	}
+	pkgs, err := packages.Load(&packages.Config{Mode: packages.LoadAllSyntax, Dir: "../../testdata"}, "./tmplread")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := Analyze(pkgs, nil, strings.TrimSpace(string(out)))
+	if !res.Applicable {
+		t.Fatalf("not applicable: %v", res.Reasons)
+	}
+	if got := strings.Join(res.Names, ","); got != "Title,Upper" {
+		t.Errorf("names = %s", got)
+	}
+	if len(res.Sources) != 3 {
+		t.Errorf("sources = %v", res.Sources)
+	}
+}
