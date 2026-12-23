@@ -13,6 +13,7 @@ Go のバージョンごとの結果をまとめます。手順を再現する�
 | 標準ライブラリ網羅 | `test/stdsweep` | 全パッケージの blank import で、サイズと実行結果を比較 |
 | テストでの検証 | `go-treeshake test`、`testdata/apptests` | 本番の削除をテストバイナリに適用、reflect の計測、起動時のシステムコール比較 |
 | サードパーティのモジュール | `scripts/verify-deps.sh`、`testdata/thirdparty` | module cache にある cobra、logrus、prometheus、x/text、grpc: サイズ、出力、モジュール情報 |
+| Go ツールチェーン | `scripts/verify-gotools.sh` | cmd/compile・link・asm・gofmt・vet・go を go-treeshake でビルド。std と cmd を両方で作り直し、出力をすべてバイト単位で比較 |
 | go-treeshake 自身 | `scripts/verify-self.sh` | 自分のパッケージに `go-treeshake test`。go-treeshake でビルドした go-treeshake が同じプランを書くこと |
 | 上記すべてを Go のバージョンごとに | `scripts/verify-matrix.sh` | |
 
@@ -261,6 +262,29 @@ Go 1.28rc1 で全体の抑制率が下がっているのは、主に go/types �
     解析できるようになり、expvar は 6.98MB → 2.88MB）
 * **悪化させない**: 削るものがほとんど無いパッケージ（container/heap など）では、配置揃えで数十バイト大きくなることがありました。
   結果が元より大きい場合は、元のバイナリをそのまま出力します。
+
+## Go ツールチェーン
+
+`scripts/verify-gotools.sh` は、Go ツールチェーン自身のコマンドを go-treeshake でビルドし、通常のビルドと比べます。コンパイラの
+出力は厳しい検査になります。std と cmd を `-toolexec` のラッパー経由で作り直し（`go build -a`）、compile・link・asm の両方の
+ビルドを同じ引数で実行して、出力をバイト単位で比べます。gofmt・`go list`・vet は出力を比べます（vet は指摘の順序が決まって
+いないため、並べ替えて比べる）。
+
+darwin/arm64、Go 1.27.3、既定のオプション（サイズは `-s -w` なし）:
+
+| コマンド | `go build` | go-treeshake |
+|---|---:|---:|
+| compile | 36,264,130 | 34,910,482（-3.7%） |
+| link | 9,637,138 | 8,713,794（-9.6%） |
+| asm | 7,092,178 | 6,839,682（-3.6%） |
+| gofmt | 4,211,074 | 3,977,106（-5.6%） |
+| vet | 11,916,466 | 11,455,218（-3.9%） |
+| go | 22,065,410 | 21,187,922（-4.0%） |
+
+std と cmd の作り直し: コンパイル 944 回、アセンブル 176 回、リンク 21 回の出力がすべてバイト単位で一致。GOROOT/src への
+gofmt、`go list -deps -json std`、vet の指摘も一致。`-ldflags="-s -w"` では、cmd/compile は 25,283,842 から 24,196,066 バイト
+（-4.3%）になります。リフレクションの許可リストが適用されるようになったためです（受け手の型 2,483 個。以前は型フロー解析が
+上限を超えていた）。スクリプトの所要時間は約 3 分です。
 
 ## サードパーティのモジュール
 
