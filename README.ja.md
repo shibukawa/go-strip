@@ -25,7 +25,9 @@ $ go-treeshake build -ldflags="-s -w" -o app .   # 1,810,695 バイト（-49.9%�
 | net/rpc のサーバとクライアント | 6.07MB | 3.11MB（-48.8%） | -48.3% |
 | JSON を返す HTTP サーバとクライアント（net/http の大半を使う） | 7.21MB | 7.01MB（-2.8%） | -2.7% |
 
-上の表のバイナリは、すべて元と同じ動作をします。ELF（Linux）、PE（Windows）、Mach-O（macOS）、WebAssembly
+上の表のバイナリは、すべて元と同じ動作をします。例外は 1 つだけで、同じ内容の関数を 1 つにまとめた場合（同一コードの畳み込み。
+既定で有効）、まとめられた関数はスタックトレースや `runtime.Caller`/`FuncForPC` で残した関数の名前と行番号を示します。
+`-no-icf` で無効にできます。ELF（Linux）、PE（Windows）、Mach-O（macOS）、WebAssembly
 （`js/wasm`、`wasip1/wasm`）に対応しています。Go 1.27.5 と Go 1.28rc1 で検証しています。検証の方法と結果（標準ライブラリの
 全パッケージを使った網羅テストを含む）は [docs/verification.ja.md](docs/verification.ja.md) にまとめています。
 
@@ -84,6 +86,7 @@ size: 5361966 -> 2727702 bytes (-2634264, -49.13%)
 | `-no-fmt` / `-fmt` | 自動 | 自分のモジュールの単純な `fmt` 呼び出し（`fmt.Println("x", n)` など）を直接のコードに書き換える。既定では、それで `fmt` がバイナリから丸ごと消えるときだけ。`-fmt` で常に適用 |
 | `-no-template` | 有効 | `text/template`・`html/template` のテンプレートがすべてビルド時に分かるとき、テンプレートから呼べるメソッドだけを残させる |
 | `-no-reflect` | 有効 | `reflect` の `Method`/`MethodByName` が非定数の引数で呼ばれるとき、全型の exported メソッドではなく、その呼び出しに届きうる型のメソッドだけを残す |
+| `-no-icf` | 有効 | 同一コードの畳み込み: コードとフレーム・GC のメタデータが同じ関数を 1 つだけ残す（amd64、arm64）。まとめられた関数は、スタックトレース、`runtime.Caller`、`runtime.FuncForPC` で残した関数の名前と行番号を示す |
 | `-no-runtime` | 有効 | プログラムが有効にできない実行トレーサと CPU プロファイラを runtime から取り除く（`runtime/trace` や `runtime/pprof` を使わない場合） |
 | `-no-deps` | 有効 | module cache にあるサードパーティのモジュールも書き換える。コピーからビルドし（`go.mod` は変更しない）、バイナリに入るファイル名とモジュール情報（`go version -m`、`runtime/debug.ReadBuildInfo`）は通常のビルドと同じになる |
 | `-fips-inits` | 無効 | FIPS 140 暗号モジュール内の初期化（自己テストの登録）も取り除く。`GODEBUG=fips140=on` で実行しないプログラム向け。既定で FIPS モードになるビルド（`GOFIPS140`、`godebug fips140=on`）では使えない |
@@ -237,6 +240,9 @@ jobs:
 * **到達できない runtime の機能。** 実行トレーサと CPU プロファイラは、有効にする手段がなくても、スケジューラやシグナル
   ハンドラのフック経由でリンクされたままになっています。
 * **`fmt`**: 自分のモジュールでの使い方がすべて直接のコードに置き換えられ、ほかに必要とするものがない場合。
+* **同じ内容の関数。** コンパイラは、`defer` ごとのラッパー、同じ形の型で実体化したジェネリック関数、生成されたマーシャリング
+  コードなど、機械語がまったく同じ関数を多数出力します。リンカはそれらをすべて残しますが、go-treeshake は 1 つだけ残します
+  （中規模以上のプログラムで 1〜3%）。
 
 それぞれの判断の仕組みは [docs/design.ja.md](docs/design.ja.md) にまとめています。
 
@@ -251,6 +257,9 @@ jobs:
 * runtime、`internal/runtime/*`、cgo で処理されたファイル、FIPS 140 モジュール（`-fips-inits` を付けない場合）には手を触れません。
 * panic する初期化子（不正な定数に対する `regexp.MustCompile` など）を消すと、その panic も起きなくなります。そうした項目には
   プランファイルで `may panic` が付き、初期化子が決定的なら `go-treeshake test` で検証します。
+* 同一コードの畳み込みは、まとめられた関数についてトレースバックの表示を変えます（名前と行番号が残した関数のものになる。呼び出しの
+  連なりは変わらない）。また、それらの `reflect.Value.Pointer` が等しくなります。内部リンクした amd64 と arm64 の実行ファイルでだけ行い
+  （標準ライブラリ以外の cgo パッケージや `-linkmode=external` による外部リンク、wasm、共有ライブラリ、プラグインでは行わない）、runtime と FIPS 140 モジュールの関数はまとめません。`-no-icf` で無効にできます。
 * リフレクションの許可リストは、静的解析と実行時の安全網を組み合わせたものです。詳しくは
   [docs/design.ja.md](docs/design.ja.md#リフレクションの全メソッド保持-reflect) を参照してください。
 * 実行時の動作は Linux（ELF）、WebAssembly（Node.js）、CI（`.github/workflows/verify.yml`）で Windows（PE）と macOS（Mach-O）で

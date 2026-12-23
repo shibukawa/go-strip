@@ -4,12 +4,17 @@ package ld
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/binary"
+	"internal/abi"
 	"os"
 	"strconv"
 	"strings"
 
 	"cmd/internal/goobj"
+	"cmd/internal/sys"
 	"cmd/link/internal/loader"
+	"cmd/link/internal/sym"
 )
 
 var gotreeshakeRoots []loader.Sym
@@ -171,4 +176,296 @@ func gotreeshakeMarkMethod(d *deadcodePass, m methodref, reflectFallback, byIfac
 		d.mark(relocs.At(m.r).Sym(), m.src)
 	}
 	return byReflect || byIface
+}
+
+// Identical code folding ($GOTREESHAKE_ICF set): functions whose code,
+// relocations (up to folding of their targets), frame and GC metadata are
+// identical are replaced by one of them. Every reference to a folded copy is
+// redirected to the function kept, and the copies, with metadata only they
+// use, become unreachable, so they are left out of the function list, the
+// function table and the debug information. Only what tracebacks show
+// differs: the name and the lines of a folded copy are those of the function
+// kept. $GOTREESHAKE_ICF names a file that receives "<functions> <bytes>
+// <why not applied>".
+func gotreeshakeICF(d *deadcodePass) {
+	out := os.Getenv("GOTREESHAKE_ICF")
+	if out == "" {
+		return
+	}
+	ctxt := d.ctxt
+	report := func(n int, size int64, why string) {
+		os.WriteFile(out, []byte(strconv.Itoa(n)+" "+strconv.FormatInt(size, 10)+" "+why+"\n"), 0o644)
+	}
+	// With external linking the copies would need entries of their own in
+	// the symbol table the host linker resolves relocations against.
+	if ctxt.DynlinkingGo() || ctxt.IsExternal() || (ctxt.BuildMode != BuildModeExe && ctxt.BuildMode != BuildModePIE) ||
+		(ctxt.Arch.Family != sys.AMD64 && ctxt.Arch.Family != sys.ARM64) {
+		why := "unsupported-architecture"
+		switch {
+		case ctxt.IsExternal():
+			why = "external-linking"
+		case ctxt.DynlinkingGo() || (ctxt.BuildMode != BuildModeExe && ctxt.BuildMode != BuildModePIE):
+			why = "build-mode"
+		}
+		report(0, 0, why)
+		return
+	}
+	ldr := d.ldr
+	n := ldr.NSym()
+	// Functions referenced from the FIPS 140 module are not folded away:
+	// its code is checked as it was linked.
+	fipsRef := map[loader.Sym]bool{}
+	for i := 1; i < n; i++ {
+		s := loader.Sym(i)
+		if !ldr.AttrReachable(s) {
+			continue
+		}
+		switch ldr.SymType(s) {
+		case sym.STEXTFIPS, sym.SRODATAFIPS, sym.SNOPTRDATAFIPS, sym.SDATAFIPS:
+			relocs := ldr.Relocs(s)
+			for j := 0; j < relocs.Count(); j++ {
+				fipsRef[relocs.At(j).Sym()] = true
+			}
+		}
+	}
+	type fn struct {
+		s       loader.Sym
+		hash    string
+		targets []loader.Sym
+	}
+	var fns []*fn
+	var buf []byte
+	for i := 1; i < n; i++ {
+		s := loader.Sym(i)
+		if !ldr.AttrReachable(s) || ldr.SymType(s) != sym.STEXT || !gotreeshakeICFEligible(ldr, s) {
+			continue
+		}
+		h, targets, ok := gotreeshakeICFHash(ldr, s, buf[:0])
+		if !ok {
+			continue
+		}
+		fns = append(fns, &fn{s: s, hash: h, targets: targets})
+	}
+	// Partition refinement: two functions are identical when their own
+	// content is and every relocation target is the same symbol or is
+	// identical too.
+	class := map[loader.Sym]int{}
+	{
+		ids := map[string]int{}
+		for _, f := range fns {
+			id, ok := ids[f.hash]
+			if !ok {
+				id = len(ids)
+				ids[f.hash] = id
+			}
+			class[f.s] = id
+		}
+	}
+	for {
+		ids := map[string]int{}
+		next := make(map[loader.Sym]int, len(fns))
+		var key []byte
+		for _, f := range fns {
+			key = strconv.AppendInt(key[:0], int64(class[f.s]), 10)
+			for _, t := range f.targets {
+				if c, ok := class[t]; ok {
+					key = append(key, '|', 'c')
+					key = strconv.AppendInt(key, int64(c), 10)
+				} else {
+					key = append(key, '|', 's')
+					key = strconv.AppendInt(key, int64(t), 10)
+				}
+			}
+			id, ok := ids[string(key)]
+			if !ok {
+				id = len(ids)
+				ids[string(key)] = id
+			}
+			next[f.s] = id
+		}
+		before := map[int]bool{}
+		for _, c := range class {
+			before[c] = true
+		}
+		class = next
+		if len(ids) == len(before) {
+			break
+		}
+	}
+	// The function kept is the first of its class (by symbol index, which
+	// is deterministic); copies referenced from the FIPS module stay.
+	keep := map[int]loader.Sym{}
+	canon := map[loader.Sym]loader.Sym{}
+	for _, f := range fns {
+		c := class[f.s]
+		if k, ok := keep[c]; ok && !fipsRef[f.s] {
+			canon[f.s] = k
+		} else if !ok {
+			keep[c] = f.s
+		}
+	}
+	if len(canon) == 0 {
+		report(0, 0, "")
+		return
+	}
+	// A copy stays reachable (references to it are not rewritten: object
+	// symbols converted for that lose their itab, type and typelink
+	// flags), but leaves the function list (gotreeshakeICFTextp) and takes
+	// the address of the function kept (gotreeshakeICFAlias). Metadata only
+	// the copies use is not laid out.
+	used := map[loader.Sym]bool{}
+	for i := 1; i < n; i++ {
+		s := loader.Sym(i)
+		if !ldr.AttrReachable(s) || canon[s] != 0 {
+			continue
+		}
+		for j := 0; j < ldr.NAux(s); j++ {
+			used[ldr.Aux(s, j).Sym()] = true
+		}
+		relocs := ldr.Relocs(s)
+		for j := 0; j < relocs.Count(); j++ {
+			used[relocs.At(j).Sym()] = true
+		}
+	}
+	var size int64
+	for s := range canon {
+		size += ldr.SymSize(s)
+		for j := 0; j < ldr.NAux(s); j++ {
+			if a := ldr.Aux(s, j).Sym(); a != 0 && !used[a] {
+				ldr.SetAttrReachable(a, false)
+			}
+		}
+	}
+	gotreeshakeICFCanon = canon
+	report(len(canon), size, "")
+}
+
+// gotreeshakeICFCanon maps each folded copy to the function kept.
+var gotreeshakeICFCanon map[loader.Sym]loader.Sym
+
+// gotreeshakeICFTextp (after linksetup) removes the folded copies from the
+// function lists: they are not laid out, and have no entry in the function
+// table or the debug information.
+func gotreeshakeICFTextp(ctxt *Link) {
+	if len(gotreeshakeICFCanon) == 0 {
+		return
+	}
+	keep := func(list []loader.Sym) []loader.Sym {
+		out := list[:0]
+		for _, s := range list {
+			if _, ok := gotreeshakeICFCanon[s]; !ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	ctxt.Textp = keep(ctxt.Textp)
+	for _, lib := range ctxt.Library {
+		for _, u := range lib.Units {
+			u.Textp = keep(u.Textp)
+		}
+	}
+}
+
+// gotreeshakeICFAlias (after textaddress) gives each folded copy the address
+// of the function kept, so that every reference to it resolves there.
+func gotreeshakeICFAlias(ctxt *Link) {
+	ldr := ctxt.loader
+	for s, c := range gotreeshakeICFCanon {
+		ldr.SetSymSect(s, ldr.SymSect(c))
+		ldr.SetSymValue(s, ldr.SymValue(c))
+	}
+}
+
+// gotreeshakeICFEligible excludes functions the linker or the runtime find
+// by name or treat specially.
+func gotreeshakeICFEligible(ldr *loader.Loader, s loader.Sym) bool {
+	if ldr.AttrSpecial(s) || ldr.AttrCgoExport(s) || ldr.IsExternal(s) {
+		return false
+	}
+	switch pkg := ldr.SymPkg(s); {
+	case pkg == "runtime", strings.HasPrefix(pkg, "runtime/"), strings.HasPrefix(pkg, "internal/runtime/"),
+		pkg == "internal/abi", pkg == "internal/bytealg", pkg == "unsafe",
+		strings.HasPrefix(pkg, "crypto/internal/fips140"):
+		return false
+	}
+	if name := ldr.SymName(s); name == "main.main" || strings.HasPrefix(name, "runtime.") {
+		return false
+	}
+	fi := ldr.FuncInfo(s)
+	if !fi.Valid() {
+		return false
+	}
+	switch fi.FuncID() {
+	case abi.FuncIDNormal, abi.FuncIDWrapper:
+		return true
+	}
+	return false
+}
+
+// gotreeshakeICFHash hashes what a function folded into another must share:
+// code, relocations without their targets, frame and GC metadata. Line
+// tables, the inline tree and the argument information only change what
+// tracebacks show. It also returns the relocation targets in order.
+func gotreeshakeICFHash(ldr *loader.Loader, s loader.Sym, buf []byte) (string, []loader.Sym, bool) {
+	fi := ldr.FuncInfo(s)
+	h := sha256.New()
+	var b [8]byte
+	put := func(v int64) { binary.LittleEndian.PutUint64(b[:], uint64(v)); h.Write(b[:]) }
+	put(ldr.SymSize(s))
+	h.Write(ldr.Data(s))
+	put(int64(fi.Args()))
+	put(int64(fi.Locals()))
+	put(int64(fi.FuncID()))
+	put(int64(fi.FuncFlag()))
+	var targets []loader.Sym
+	relocs := ldr.Relocs(s)
+	for j := 0; j < relocs.Count(); j++ {
+		r := relocs.At(j)
+		put(int64(r.Off()))
+		put(int64(r.Siz()))
+		put(int64(r.Type()))
+		put(r.Add())
+		targets = append(targets, r.Sym())
+	}
+	content := func(x loader.Sym) {
+		if x == 0 {
+			put(-1)
+			return
+		}
+		put(ldr.SymSize(x))
+		h.Write(ldr.Data(x))
+		rs := ldr.Relocs(x)
+		put(int64(rs.Count()))
+		for j := 0; j < rs.Count(); j++ {
+			r := rs.At(j)
+			put(int64(r.Off()))
+			put(int64(r.Type()))
+			put(r.Add())
+			h.Write([]byte(ldr.SymName(r.Sym())))
+			h.Write([]byte{0})
+		}
+	}
+	pcsp, _, _, _, pcdata := ldr.PcdataAuxs(s, nil)
+	content(pcsp)
+	put(int64(len(pcdata)))
+	for k, p := range pcdata {
+		if k == abi.PCDATA_InlTreeIndex || k == abi.PCDATA_ArgLiveIndex {
+			continue // tracebacks only
+		}
+		put(int64(k))
+		content(p)
+	}
+	fds := ldr.Funcdata(s, nil)
+	put(int64(len(fds)))
+	for k, fd := range fds {
+		switch k {
+		case abi.FUNCDATA_InlTree, abi.FUNCDATA_ArgInfo, abi.FUNCDATA_ArgLiveInfo, abi.FUNCDATA_WrapInfo:
+			continue // tracebacks only
+		}
+		put(int64(k))
+		content(fd)
+	}
+	_ = buf
+	return string(h.Sum(nil)), targets, true
 }

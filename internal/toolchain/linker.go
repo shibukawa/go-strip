@@ -31,6 +31,9 @@ var dumpSource string
 const (
 	anchorMark = "	if symIdx != 0 && !d.ldr.AttrReachable(symIdx) {\n"
 	anchorEnd  = "	if *flagPruneWeakMap {\n		d.mapinitcleanup()\n	}\n}\n"
+	// In cmd/link/internal/ld/main.go.
+	anchorLinksetup   = "\tctxt.linksetup()\n"
+	anchorTextaddress = "\tctxt.textaddress()\n"
 	// When reflection may call any exported method ("reflectSeen"), the
 	// linker keeps exported methods of every type used in interfaces. The
 	// patch lets an allowlist restrict that to selected receiver types.
@@ -62,10 +65,16 @@ func PatchedLinker() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	mainPath := filepath.Join(filepath.Dir(deadcodePath), "main.go")
+	mainOrig, err := os.ReadFile(mainPath)
+	if err != nil {
+		return "", err
+	}
 	h := sha256.New()
 	h.Write([]byte(version))
 	h.Write([]byte(goroot))
 	h.Write(orig)
+	h.Write(mainOrig)
 	h.Write([]byte(dumpSource))
 	key := hex.EncodeToString(h.Sum(nil))[:16]
 
@@ -90,7 +99,7 @@ func PatchedLinker() (string, error) {
 		return "", fmt.Errorf("cannot patch %s: anchors not found (unsupported Go version %s?)", deadcodePath, version)
 	}
 	src = strings.Replace(src, anchorMark, anchorMark+"\t\tif parent == 0 {\n\t\t\tgotreeshakeRoots = append(gotreeshakeRoots, symIdx)\n\t\t}\n", 1)
-	src = strings.Replace(src, anchorEnd, "	if *flagPruneWeakMap {\n		d.mapinitcleanup()\n	}\n	gotreeshakeDumpGraph(&d)\n}\n", 1)
+	src = strings.Replace(src, anchorEnd, "	if *flagPruneWeakMap {\n		d.mapinitcleanup()\n	}\n	gotreeshakeICF(&d)\n	gotreeshakeDumpGraph(&d)\n}\n", 1)
 
 	// Same line, but also record which methods are kept only because of
 	// reflection (the rest of the condition is unchanged).
@@ -98,6 +107,16 @@ func PatchedLinker() (string, error) {
 	if strings.Count(src, reflectLine) != 1 {
 		return "", fmt.Errorf("cannot patch %s: method marking condition changed (unsupported Go version %s?)", deadcodePath, version)
 	}
+	// Identical code folding: the copies leave the function lists after
+	// linksetup and take the address of the function kept after
+	// textaddress (gotreeshake_dump.go).
+	mainSrc := string(mainOrig)
+	if strings.Count(mainSrc, anchorLinksetup) != 1 || strings.Count(mainSrc, anchorTextaddress) != 1 {
+		return "", fmt.Errorf("cannot patch %s: anchors not found (unsupported Go version %s?)", mainPath, version)
+	}
+	mainSrc = strings.Replace(mainSrc, anchorLinksetup, anchorLinksetup+"\tgotreeshakeICFTextp(ctxt)\n", 1)
+	mainSrc = strings.Replace(mainSrc, anchorTextaddress, anchorTextaddress+"\tgotreeshakeICFAlias(ctxt)\n", 1)
+
 	src = strings.Replace(src, reflectLine, "if gotreeshakeMarkMethod(&d, m, d.reflectSeen && (m.isExported() || d.dynlink), d.ifaceMethod[m.m] || d.genericIfaceMethod[m.m.name]) {", 1)
 
 	// Several go-treeshake processes may build the linker at the same
@@ -109,6 +128,10 @@ func PatchedLinker() (string, error) {
 	}
 	defer os.RemoveAll(work)
 	patched := filepath.Join(work, "deadcode.go")
+	patchedMain := filepath.Join(work, "main.go")
+	if err := os.WriteFile(patchedMain, []byte(mainSrc), 0o644); err != nil {
+		return "", err
+	}
 	dump := filepath.Join(work, "gotreeshake_dump.go")
 	if err := os.WriteFile(patched, []byte(src), 0o644); err != nil {
 		return "", err
@@ -118,6 +141,7 @@ func PatchedLinker() (string, error) {
 	}
 	ov := map[string]map[string]string{"Replace": {
 		deadcodePath: patched,
+		mainPath:     patchedMain,
 		filepath.Join(filepath.Dir(deadcodePath), "gotreeshake_dump.go"): dump,
 	}}
 	ovData, _ := json.Marshal(ov)

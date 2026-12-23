@@ -18,6 +18,7 @@ const (
 	envNonce  = "GOTREESHAKE_NONCE"  // forces a relink (defeats the build cache)
 	envGraph  = "GOTREESHAKE_GRAPH"  // graph output path (read by patched linker)
 	envAllow  = "GOTREESHAKE_REFLECT_ALLOW"
+	envICF    = "GOTREESHAKE_ICF" // identical code folding; names the report file
 )
 
 // Toolexec implements `go-treeshake toolexec <tool> <args...>`. It is invoked by
@@ -74,6 +75,9 @@ type Config struct {
 	// methods are kept when reflection could call any method. Using it
 	// switches the final link to the patched linker.
 	ReflectAllow string
+	// ICFReport, if set, enables identical code folding in the patched
+	// linker, which writes "<functions> <bytes>" folded into this file.
+	ICFReport string
 	// ModCopy, if set, builds third-party packages from copies outside
 	// the module cache so that the overlay may rewrite them.
 	ModCopy *ModCopy
@@ -98,7 +102,7 @@ func Build(cfg Config, output, graphOut string) error {
 		args, env = cfg.ModCopy.apply(args, env, cfg.BuildArgs)
 		toolexec = true
 	}
-	if graphOut != "" || cfg.ReflectAllow != "" {
+	if graphOut != "" || cfg.ReflectAllow != "" || cfg.ICFReport != "" {
 		linker, err := PatchedLinker()
 		if err != nil {
 			return err
@@ -124,6 +128,16 @@ func Build(cfg Config, output, graphOut string) error {
 			env = append(env, envAllow+"="+abs)
 		} else {
 			env = append(env, envAllow+"=")
+		}
+		if cfg.ICFReport != "" {
+			abs, err := filepath.Abs(cfg.ICFReport)
+			if err != nil {
+				return err
+			}
+			os.Remove(abs)
+			env = append(env, envICF+"="+abs)
+		} else {
+			env = append(env, envICF+"=")
 		}
 	}
 	if toolexec {

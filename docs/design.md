@@ -260,6 +260,44 @@ Known limits: the provenance walk does not consider reflection or unsafe writes 
 is not taken in the code (hence the safety nets). Iterators such as `reflect.Type.Methods()` are
 attributed to the receivers at their call sites.
 
+## Identical code folding (`-icf`)
+
+The compiler emits many functions with the same machine code: a wrapper for each `defer`
+(`F.deferwrap1`, 706 identical copies in a large program), generic functions instantiated for types of
+the same shape, accessors and marshalling code generated per message type. The linker keeps every
+one. In the patched linker, at the end of dead code elimination (`gotreeshakeICF`):
+
+* **What must be equal.** Two functions fold when their code, their relocations (offset, size, type,
+  addend), their argument and frame sizes, funcID and flags, the frame table (pcsp), the pcdata and
+  funcdata the runtime uses (stack maps, stack objects, unsafe points, open-coded defers) are equal,
+  and every relocation target is the same symbol or folds too. That last condition is reached by
+  partition refinement: classes start from a hash of the content and are split until the targets'
+  classes agree. Line tables, the inline tree and the argument information are not compared: they
+  only change what tracebacks show.
+* **What is excluded.** The runtime and its low-level packages (the linker and the runtime find some of
+  their functions by name), the FIPS 140 module and functions it references (its code is checked as
+  linked), special funcIDs, cgo exports. Only amd64 and arm64 executables linked internally (not shared
+  libraries, plugins, dynamic linking; not external linking either, where the host linker resolves
+  relocations against the symbol table, in which the copies have no entry).
+* **How.** A copy stays reachable and references to it are not rewritten: rewriting means converting
+  the referring symbols to external symbols, which loses the flags of the object file (an itab is no
+  longer laid out as an itab, a type descriptor no longer in typelinks; the first version did this and
+  `rpcdemo` failed with "*reflect.rtype, not *reflect.rtype (types from different scopes)"). Instead the
+  copies leave the function lists after `linksetup` (so they get no code, no entry in the function
+  table and no debug information) and take the address and section of the function kept after
+  `textaddress` (`gotreeshakeICFAlias`), so every reference resolves there. Metadata only the copies
+  use is not laid out. If the text is large enough for trampolines, a call to a copy, whose address is
+  unknown at that point, gets a trampoline, which resolves to the function kept as well.
+
+The final build always uses the patched linker for this; the analysis rounds do not fold. Measured
+(darwin/arm64, Go 1.27.3, with and without `-no-icf`):
+
+| program | binary (`-no-icf`) | functions folded | smaller by |
+|---|---:|---:|---:|
+| cli | 3.56 MB | 129 | 40 KB (1.1%) |
+| rpcdemo | 4.37 MB | 157 | 75 KB (1.7%) |
+| httpjson | 9.72 MB | 524 | 196 KB (2.0%) |
+
 ## Third-party modules
 
 The go command refuses overlays of files beneath `GOMODCACHE`. Before the analysis, go-treeshake
