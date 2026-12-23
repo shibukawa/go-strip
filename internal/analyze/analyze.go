@@ -63,6 +63,8 @@ type Options struct {
 	// RuntimePrune removes runtime subsystems the program can never enable
 	// (execution tracer, CPU profiler), proven by the linker graph.
 	RuntimePrune bool
+	// ICF folds identical functions in the final link.
+	ICF bool
 	// FIPSInits allows rewriting the FIPS 140 module's initializers (its
 	// self-test registrations). Only correct for programs never run with
 	// GODEBUG=fips140=on/only.
@@ -136,6 +138,13 @@ type Report struct {
 	ReflectTriggers []reflflow.Trigger `json:"reflect_triggers,omitempty"`
 	// RuntimePruned lists the runtime subsystems removed.
 	RuntimePruned []string `json:"runtime_pruned,omitempty"`
+	// ICFFunctions and ICFBytes: functions folded into an identical one,
+	// and their code size.
+	ICFFunctions int   `json:"icf_functions,omitempty"`
+	ICFBytes     int64 `json:"icf_bytes,omitempty"`
+	// ICFNotApplied is why identical code folding was not done (external
+	// linking, build mode, architecture), if so.
+	ICFNotApplied string `json:"icf_not_applied,omitempty"`
 	// ReflectApplied is set when the final link used an allowlist.
 	ReflectApplied bool `json:"reflect_applied,omitempty"`
 	// ReflectSummary describes whether the allowlist was applied.
@@ -499,24 +508,39 @@ func Run(opt Options) (*Report, error) {
 		rep.OverlayFiles = append(rep.OverlayFiles, p)
 	}
 	sort.Strings(rep.OverlayFiles)
+	icfReport := ""
+	if opt.ICF {
+		icfReport = filepath.Join(opt.WorkDir, "icf.txt")
+	}
+	readICF := func() {
+		if data, err := os.ReadFile(icfReport); err == nil {
+			var why string
+			fmt.Sscan(string(data), &rep.ICFFunctions, &rep.ICFBytes, &why)
+			rep.ICFNotApplied = strings.ReplaceAll(why, "-", " ")
+		}
+	}
 	if opt.DryRun && opt.GraphOut != "" {
 		bcfg := opt.Build
 		bcfg.Overlay = overlayPath
 		bcfg.ReflectAllow = opt.ReflectAllowFile
+		bcfg.ICFReport = icfReport
 		final := filepath.Join(opt.WorkDir, "final"+toolchain.ExeSuffix())
 		if err := toolchain.Build(bcfg, final, opt.GraphOut); err != nil {
 			return nil, err
 		}
 		rep.SizeAfter = fileSize(final)
+		readICF()
 	}
 	if !opt.DryRun && opt.Output != "" {
 		bcfg := opt.Build
 		bcfg.Overlay = overlayPath
 		bcfg.ReflectAllow = opt.ReflectAllowFile
+		bcfg.ICFReport = icfReport
 		if err := toolchain.Build(bcfg, opt.Output, opt.GraphOut); err != nil {
 			return nil, err
 		}
 		rep.SizeAfter = fileSize(opt.Output)
+		readICF()
 		if rep.SizeAfter > rep.SizeBefore {
 			// Nothing gained (section alignment can make a few bytes of
 			// removed data cost more): ship the original build.
@@ -530,6 +554,7 @@ func Run(opt Options) (*Report, error) {
 			logf("result was %d bytes larger than the original; keeping the original binary", rep.SizeAfter-rep.SizeBefore)
 			rep.SizeAfter = rep.SizeBefore
 			rep.KeptOriginal = true
+			rep.ICFFunctions, rep.ICFBytes = 0, 0
 			if opt.GraphOut != "" {
 				// The graph must describe the binary written.
 				if err := toolchain.Build(opt.Build, filepath.Join(opt.WorkDir, "original"+toolchain.ExeSuffix()), opt.GraphOut); err != nil {

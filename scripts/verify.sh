@@ -16,16 +16,17 @@ pct() { awk -v o="$1" -v s="$2" 'BEGIN { printf "%6.2f", 100*(s-o)/o }'; }
 go build -o "$out/go-treeshake$exe" "$root/cmd/go-treeshake"
 cd "$root/testdata"
 status=0
-for pv in hello linkname httpjson cli tlsdemo imagedemo fmtcases tmpl tmpldyn tmplfs rpcdemo rpcmiss hello:fmt cli:fmt fmtcases:fmt cli:template tmpl:template tmpldyn:template tmplfs:template rpcdemo:reflect rpcmiss:reflect tmpldyn:reflect hello:runtime rpcdemo:runtime cli:all rpcdemo:all hello:default cli:default rpcdemo:default tmpl:default; do
+for pv in hello linkname httpjson cli tlsdemo imagedemo fmtcases tmpl tmpldyn tmplfs rpcdemo rpcmiss icfdemo hello:fmt cli:fmt fmtcases:fmt cli:template tmpl:template tmpldyn:template tmplfs:template rpcdemo:reflect rpcmiss:reflect tmpldyn:reflect hello:runtime rpcdemo:runtime icfdemo:icf cli:icf httpjson:icf rpcdemo:icf cli:all rpcdemo:all hello:default cli:default rpcdemo:default tmpl:default icfdemo:default; do
 	# Specializations are on by default: the plain variant turns them all
 	# off (initializer removal only); the others enable one at a time.
-	none="-no-fmt -no-template -no-reflect -no-runtime"
+	none="-no-fmt -no-template -no-reflect -no-runtime -no-icf"
 	p=${pv%:*}; flags="$none"; tag=$p
 	case $pv in
-	*:fmt) flags="-fmt -no-template -no-reflect -no-runtime"; tag="$p-fmt";;
-	*:template) flags="-no-fmt -no-reflect -no-runtime"; tag="$p-template";;
-	*:reflect) flags="-no-fmt -no-template -no-runtime"; tag="$p-reflect";;
-	*:runtime) flags="-no-fmt -no-template -no-reflect"; tag="$p-runtime";;
+	*:fmt) flags="-fmt -no-template -no-reflect -no-runtime -no-icf"; tag="$p-fmt";;
+	*:template) flags="-no-fmt -no-reflect -no-runtime -no-icf"; tag="$p-template";;
+	*:reflect) flags="-no-fmt -no-template -no-runtime -no-icf"; tag="$p-reflect";;
+	*:runtime) flags="-no-fmt -no-template -no-reflect -no-icf"; tag="$p-runtime";;
+	*:icf) flags="-no-fmt -no-template -no-reflect -no-runtime"; tag="$p-icf";;
 	*:all) flags="-fmt"; tag="$p-all";;
 	*:default) flags=""; tag="$p-default";;
 	esac

@@ -181,6 +181,7 @@ func runBuild(mode string, args []string) error {
 		Reflect:            spec.reflect,
 		FIPSInits:          spec.fips,
 		RuntimePrune:       spec.runtime,
+		ICF:                spec.icf,
 		Deps:               spec.deps,
 		ReflectExtraTypes:  pl.ReflectExtras(),
 		SpecializeFmt:      spec.fmtForce,
@@ -203,6 +204,11 @@ func runBuild(mode string, args []string) error {
 	}
 	if len(rep.RuntimePruned) > 0 {
 		fmt.Printf("runtime: removed %s (cannot be enabled by this program)\n", strings.Join(rep.RuntimePruned, ", "))
+	}
+	if rep.ICFFunctions > 0 {
+		fmt.Printf("identical code folding: %d functions folded into identical ones (%d bytes of code)\n", rep.ICFFunctions, rep.ICFBytes)
+	} else if rep.ICFNotApplied != "" {
+		fmt.Printf("identical code folding: not applied (%s)\n", rep.ICFNotApplied)
 	}
 	if rep.ReflectSummary != "" {
 		fmt.Println(rep.ReflectSummary)
@@ -568,12 +574,12 @@ func runTest(args []string) error {
 // -<name>=false, or in the plan file); -fips-inits is opt-in because it
 // changes behavior under GODEBUG=fips140=on.
 type specFlags struct {
-	fmt, template, reflect, runtime, deps, fips     *bool
-	noFmt, noTemplate, noReflect, noRuntime, noDeps *bool
+	fmt, template, reflect, runtime, deps, icf, fips       *bool
+	noFmt, noTemplate, noReflect, noRuntime, noDeps, noICF *bool
 }
 
 type spec struct {
-	fmtForce, fmtAuto, template, reflect, runtime, deps, fips bool
+	fmtForce, fmtAuto, template, reflect, runtime, deps, icf, fips bool
 }
 
 func addSpecFlags(fs *flag.FlagSet) *specFlags {
@@ -583,12 +589,14 @@ func addSpecFlags(fs *flag.FlagSet) *specFlags {
 		reflect:    fs.Bool("reflect", true, "restrict the keep-all-methods fallback of reflection to the receiver types found by type flow analysis (plus plan reflect_extra_types)"),
 		runtime:    fs.Bool("runtime", true, "remove runtime subsystems the program cannot enable (execution tracer without runtime/trace, CPU profiler without runtime/pprof)"),
 		deps:       fs.Bool("deps", true, "also rewrite third-party modules from the module cache (built from copies; the binary records the original modules)"),
+		icf:        fs.Bool("icf", true, "fold identical functions into one (amd64, arm64); stack traces and runtime.FuncForPC then show the name and lines of the function kept"),
 		fips:       fs.Bool("fips-inits", false, "also remove FIPS 140 module initializers (self-test registrations); only for programs never run with GODEBUG=fips140=on"),
 		noFmt:      fs.Bool("no-fmt", false, "disable the fmt specialization"),
 		noTemplate: fs.Bool("no-template", false, "disable the text/template specialization"),
 		noReflect:  fs.Bool("no-reflect", false, "disable the reflection allowlist"),
 		noRuntime:  fs.Bool("no-runtime", false, "disable runtime pruning"),
 		noDeps:     fs.Bool("no-deps", false, "leave modules in the module cache unchanged"),
+		noICF:      fs.Bool("no-icf", false, "disable identical code folding"),
 	}
 }
 
@@ -606,15 +614,16 @@ func (f *specFlags) resolve(set map[string]bool, pl *plan.Plan) spec {
 		}
 		return *on // default
 	}
-	var pf, pt, pr, prt, pd *bool
+	var pf, pt, pr, prt, pd, pi *bool
 	if pl != nil {
-		pf, pt, pr, prt, pd = pl.Fmt, pl.Template, pl.Reflect, pl.Runtime, pl.Deps
+		pf, pt, pr, prt, pd, pi = pl.Fmt, pl.Template, pl.Reflect, pl.Runtime, pl.Deps, pl.ICF
 	}
 	s := spec{
 		template: pick("template", f.template, f.noTemplate, pt),
 		reflect:  pick("reflect", f.reflect, f.noReflect, pr),
 		runtime:  pick("runtime", f.runtime, f.noRuntime, prt),
 		deps:     pick("deps", f.deps, f.noDeps, pd),
+		icf:      pick("icf", f.icf, f.noICF, pi),
 		fips:     *f.fips,
 	}
 	fmtOn := pick("fmt", f.fmt, f.noFmt, pf)
@@ -642,6 +651,7 @@ func (f *specFlags) record(set map[string]bool, pl *plan.Plan) {
 	val("reflect", f.reflect, f.noReflect, &pl.Reflect)
 	val("runtime", f.runtime, f.noRuntime, &pl.Runtime)
 	val("deps", f.deps, f.noDeps, &pl.Deps)
+	val("icf", f.icf, f.noICF, &pl.ICF)
 }
 
 // goValueFlags are go build flags that take a separate value.

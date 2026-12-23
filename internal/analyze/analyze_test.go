@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/shibukawa/go-treeshake/internal/toolchain"
@@ -86,6 +88,54 @@ func TestLinknamePush(t *testing.T) {
 	b, err := exec.Command(out).CombinedOutput()
 	if err != nil || string(b) != "provided: 42\n" {
 		t.Fatalf("output %q, %v", b, err)
+	}
+}
+
+// TestICF: identical code folding (on by default) folds functions of
+// testdata/icfdemo, makes the binary smaller and keeps its output.
+func TestICF(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	if a := runtime.GOARCH; a != "amd64" && a != "arm64" {
+		t.Skip("identical code folding is implemented for amd64 and arm64")
+	}
+	dir := t.TempDir()
+	tool := filepath.Join(dir, "go-treeshake"+exeSuffix)
+	if b, err := exec.Command("go", "build", "-o", tool, "../../cmd/go-treeshake").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, b)
+	}
+	td, _ := filepath.Abs("../../testdata")
+	build := func(name string, flags ...string) (string, string) {
+		out := filepath.Join(dir, name+exeSuffix)
+		args := append(append([]string{"build"}, flags...), "-o", out, "-work", filepath.Join(dir, "work-"+name), "./icfdemo")
+		cmd := exec.Command(tool, args...)
+		cmd.Dir = td
+		b, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v\n%s", err, b)
+		}
+		return out, string(b)
+	}
+	icf, log := build("icf")
+	noicf, _ := build("noicf", "-no-icf")
+	if !strings.Contains(log, "identical code folding: ") {
+		t.Fatalf("nothing folded:\n%s", log)
+	}
+	if fileSize(icf) >= fileSize(noicf) {
+		t.Errorf("not smaller: %d with folding, %d without", fileSize(icf), fileSize(noicf))
+	}
+	orig := filepath.Join(dir, "orig"+exeSuffix)
+	if err := toolchain.Build(toolchain.Config{Dir: td, Packages: []string{"./icfdemo"}}, orig, ""); err != nil {
+		t.Fatal(err)
+	}
+	want, err := exec.Command(orig).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := exec.Command(icf).Output()
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("output %q, %v; want %q", got, err, want)
 	}
 }
 

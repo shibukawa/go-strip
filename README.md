@@ -28,7 +28,9 @@ $ go-treeshake build -ldflags="-s -w" -o app .   # 1,810,695 bytes  (-49.9%)
 | net/rpc server and client | 6.07 MB | 3.11 MB (-48.8%) | -48.3% |
 | HTTP server/client with JSON (uses most of net/http) | 7.21 MB | 7.01 MB (-2.8%) | -2.7% |
 
-Every binary above behaves exactly like the original. ELF (Linux), PE (Windows), Mach-O (macOS) and
+Every binary above behaves exactly like the original, with one exception: a function folded into an
+identical one (identical code folding, on by default) shows the name and lines of the function kept in
+stack traces and `runtime.Caller`/`FuncForPC`; `-no-icf` turns folding off. ELF (Linux), PE (Windows), Mach-O (macOS) and
 WebAssembly (`js/wasm`, `wasip1/wasm`) are supported. Verified with Go 1.27.5 and Go 1.28rc1; see
 [docs/verification.md](docs/verification.md) for the methods and full results, including a sweep over
 every standard library package.
@@ -94,6 +96,7 @@ file, then the defaults.
 | `-no-template` | on | when all `text/template` / `html/template` templates are known at build time, the linker keeps only the methods the templates can call |
 | `-no-reflect` | on | when code calls `reflect` `Method`/`MethodByName` with a non-constant argument, keeps methods only for the types that can reach that call instead of every exported method of every type |
 | `-no-runtime` | on | removes the execution tracer and the CPU profiler from the runtime when the program cannot enable them (no `runtime/trace`, no `runtime/pprof`) |
+| `-no-icf` | on | identical code folding: functions with the same code and the same frame and GC metadata are kept once (amd64, arm64). A folded function shows the name and lines of the function kept in stack traces, `runtime.Caller` and `runtime.FuncForPC` |
 | `-no-deps` | on | also rewrites third-party modules from the module cache. They are built from copies (`go.mod` is not changed); file names and the module information in the binary (`go version -m`, `runtime/debug.ReadBuildInfo`) stay those of a normal build |
 | `-fips-inits` | off | also removes initialization inside the FIPS 140 crypto module (its self-test registrations); only for programs never run with `GODEBUG=fips140=on`; refused for programs built to run in FIPS mode by default (`GOFIPS140`, `godebug fips140=on`) |
 | `-plan file` | | follow and update a plan file (below) |
@@ -251,6 +254,9 @@ Notes:
 * **Unreachable runtime subsystems.** The execution tracer and the CPU profiler stay linked through
   hooks in the scheduler and the signal handler even when nothing can enable them.
 * **`fmt`**, when every use in your module can be replaced by direct code and nothing else needs it.
+* **Identical functions.** The compiler emits many functions with the same machine code: a wrapper for
+  each `defer`, generic functions instantiated for types of the same shape, generated marshalling code.
+  The linker keeps them all; go-treeshake keeps one (1–3% of mid-size and large programs).
 
 How each of these is decided is described in [docs/design.md](docs/design.md).
 
@@ -269,6 +275,12 @@ How each of these is decided is described in [docs/design.md](docs/design.md).
 * Removing an initializer that would panic (for example `regexp.MustCompile` on an invalid constant)
   removes the panic. Such entries are marked `may panic` in the plan file; `go-treeshake test` verifies
   them when the initializer is deterministic.
+* Identical code folding changes what tracebacks show for the functions folded (their name and lines are
+  those of the function kept; the call chain is unchanged) and makes their `reflect.Value.Pointer`
+  equal. It is implemented for amd64 and arm64 executables linked internally (not with external linking, which
+cgo packages outside the standard library or `-linkmode=external` select, nor for wasm, shared libraries
+or plugins), and
+  never folds functions of the runtime or the FIPS 140 module. `-no-icf` turns it off.
 * The reflection allowlist combines static analysis with run-time safety nets; see
   [docs/design.md](docs/design.md#reflection-allowlist--reflect).
 * Run-time behavior is verified on Linux (ELF), WebAssembly (Node.js), and, in CI
