@@ -1,0 +1,31 @@
+name: retry runner shortage
+
+# GitHub sometimes cannot give a job a runner ("The job was not acquired by
+# Runner of type hosted even after multiple attempts", macOS arm64 in
+# particular): the job is cancelled after 15 minutes without running a step.
+# When every job of a verify run that did not succeed is such a job, rerun
+# them, at most twice. Real failures are left alone.
+#
+# workflow_run workflows only run from the default branch.
+on:
+  workflow_run:
+    workflows: [verify]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    if: >-
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rerun jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: scripts/ci-retry-runner-shortage.sh

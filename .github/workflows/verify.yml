@@ -27,22 +27,79 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27'
+          # Caches are handled below: setup-go's cache is keyed on the root
+          # go.sum only and never updated afterwards, so its build cache
+          # would go stale.
+          cache: false
       - name: Go version
-        run: go version && go env GOOS GOARCH
+        id: go
+        run: |
+          go version && go env GOOS GOARCH
+          # Git Bash on Windows: forward slashes, which actions/cache accepts.
+          p() { if command -v cygpath > /dev/null; then cygpath -m "$1"; else echo "$1"; fi; }
+          case "$RUNNER_OS" in
+          Linux) user=$HOME/.cache ;;
+          macOS) user=$HOME/Library/Caches ;;
+          Windows) user=$LOCALAPPDATA ;;
+          esac
+          {
+            echo "version=$(go env GOVERSION)"
+            echo "gocache=$(p "$(go env GOCACHE)")"
+            echo "gomodcache=$(p "$(go env GOMODCACHE)")"
+            # The patched linker and the module copies of go-treeshake.
+            echo "treeshake=$(p "$user")/go-treeshake"
+          } >> "$GITHUB_OUTPUT"
+      - name: Module cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.go.outputs.gomodcache }}
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: gomod-${{ runner.os }}-
+      # The build cache is saved after every run (a new key each time) and
+      # restored from the latest one: go-treeshake rebuilds the standard
+      # library with overlays many times, and those compilations are keyed on
+      # their inputs, so they are reused across runs. Links are never cached.
+      - name: Build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.go.outputs.gocache }}
+            ${{ steps.go.outputs.treeshake }}
+          key: gobuild-${{ runner.os }}-${{ steps.go.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: gobuild-${{ runner.os }}-${{ steps.go.outputs.version }}-
       - name: Unit tests
         run: go test ./...
-      - name: Regression tests
-        run: scripts/verify.sh "$RUNNER_TEMP/verify"
-      - name: Third-party modules
-        run: scripts/verify-deps.sh "$RUNNER_TEMP/verify-deps"
-      - name: go-treeshake on itself
-        run: scripts/verify-self.sh "$RUNNER_TEMP/verify-self"
+      # The three suites are independent; they run at the same time and their
+      # logs are printed one after the other.
+      - name: Regression tests, third-party modules, go-treeshake on itself
+        run: |
+          suite() {
+            name=$1; shift
+            "$@" > "$RUNNER_TEMP/$name.txt" 2>&1
+            echo $? > "$RUNNER_TEMP/$name.status"
+          }
+          suite regression scripts/verify.sh "$RUNNER_TEMP/verify" &
+          suite deps scripts/verify-deps.sh "$RUNNER_TEMP/verify-deps" &
+          suite self scripts/verify-self.sh "$RUNNER_TEMP/verify-self" &
+          wait
+          status=0
+          for name in regression deps self; do
+            echo "::group::$name (exit $(cat "$RUNNER_TEMP/$name.status"))"
+            cat "$RUNNER_TEMP/$name.txt"
+            echo "::endgroup::"
+            if [ "$(cat "$RUNNER_TEMP/$name.status")" != 0 ]; then
+              echo "::error::$name failed"
+              status=1
+            fi
+          done
+          exit $status
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: verify-${{ matrix.os }}
           path: |
+            ${{ runner.temp }}/*.txt
             ${{ runner.temp }}/verify/*.out
             ${{ runner.temp }}/verify/*.log
             ${{ runner.temp }}/verify/*.diff
