@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"cmd/internal/goobj"
 	"cmd/link/internal/loader"
 )
 
@@ -16,7 +17,7 @@ var gotreeshakeRoots []loader.Sym
 // gotreeshakeDumpGraph writes the reachable symbol graph to $GOTREESHAKE_GRAPH.
 //
 //	S <idx> <name> <symkind> <size> <pkg> <flags>   (flags: M = calls reflect Method/MethodByName with a non-constant; R = method kept only because reflection may call any method)
-//	R <from> <to> <reloctype> [weak]
+//	R <from> <to> <reloctype> [weak]   (reloctype aux: an auxiliary symbol, e.g. funcdata)
 //	O <idx>   (deadcode root)
 func gotreeshakeDumpGraph(d *deadcodePass) {
 	out := os.Getenv("GOTREESHAKE_GRAPH")
@@ -75,6 +76,25 @@ func gotreeshakeDumpGraph(d *deadcodePass) {
 				w.WriteString("\tweak")
 			}
 			w.WriteByte('\n')
+		}
+		// Auxiliary symbols (funcdata such as gclocals and stack objects,
+		// pc tables, ...) are marked reachable with their function, not
+		// through relocations. The type of a variable (AuxGotype) is not:
+		// deadcode does not follow it either.
+		for j := 0; j < ldr.NAux(s); j++ {
+			a := ldr.Aux(s, j)
+			if a.Type() == goobj.AuxGotype {
+				continue
+			}
+			as := a.Sym()
+			if as == 0 || !ldr.AttrReachable(as) {
+				continue
+			}
+			w.WriteString("R\t")
+			w.WriteString(strconv.Itoa(i))
+			w.WriteByte('\t')
+			w.WriteString(strconv.Itoa(int(as)))
+			w.WriteString("\taux\n")
 		}
 	}
 }

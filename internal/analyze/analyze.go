@@ -43,6 +43,10 @@ type Options struct {
 	Log       io.Writer
 	Verbose   bool
 	DryRun    bool // analyze only; do not produce the final binary
+	// GraphOut, if set, receives the linker graph of the final binary
+	// (go-treeshake bloat). With DryRun, the final binary is built into
+	// the work directory for it.
+	GraphOut string
 	// SpecializeFmt rewrites simple fmt calls in the main module first.
 	SpecializeFmt bool
 	// FmtAuto applies the fmt rewrite only if it lets fmt drop out of the
@@ -495,11 +499,21 @@ func Run(opt Options) (*Report, error) {
 		rep.OverlayFiles = append(rep.OverlayFiles, p)
 	}
 	sort.Strings(rep.OverlayFiles)
+	if opt.DryRun && opt.GraphOut != "" {
+		bcfg := opt.Build
+		bcfg.Overlay = overlayPath
+		bcfg.ReflectAllow = opt.ReflectAllowFile
+		final := filepath.Join(opt.WorkDir, "final"+toolchain.ExeSuffix())
+		if err := toolchain.Build(bcfg, final, opt.GraphOut); err != nil {
+			return nil, err
+		}
+		rep.SizeAfter = fileSize(final)
+	}
 	if !opt.DryRun && opt.Output != "" {
 		bcfg := opt.Build
 		bcfg.Overlay = overlayPath
 		bcfg.ReflectAllow = opt.ReflectAllowFile
-		if err := toolchain.Build(bcfg, opt.Output, ""); err != nil {
+		if err := toolchain.Build(bcfg, opt.Output, opt.GraphOut); err != nil {
 			return nil, err
 		}
 		rep.SizeAfter = fileSize(opt.Output)
@@ -516,6 +530,12 @@ func Run(opt Options) (*Report, error) {
 			logf("result was %d bytes larger than the original; keeping the original binary", rep.SizeAfter-rep.SizeBefore)
 			rep.SizeAfter = rep.SizeBefore
 			rep.KeptOriginal = true
+			if opt.GraphOut != "" {
+				// The graph must describe the binary written.
+				if err := toolchain.Build(opt.Build, filepath.Join(opt.WorkDir, "original"+toolchain.ExeSuffix()), opt.GraphOut); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	rep.st = &runState{opt: opt, removed: removed, base: base}

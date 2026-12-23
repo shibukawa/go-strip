@@ -321,6 +321,29 @@ not_removable:                # regenerated on every run: why others are kept
 * When the template specialization applies, `go-treeshake plan` measures the extra cost of each kept name
   by relinking without it (`template_name_costs`; a few hundred bytes of noise come from section alignment).
 
+## What keeps the bytes (`bloat`)
+
+The graph dump has every reachable symbol with its size and every relocation, so it answers "what
+would go if this were not referenced" without building variants. `bloat` computes the dominator tree
+(Cooper, Harvey and Kennedy's iterative algorithm) from a virtual root above the linker's roots:
+the retained size of a symbol is its own size plus that of every symbol it dominates. A package's
+retained size is what becomes unreachable when no symbol outside it references it (one reachability
+pass per package, in parallel). Weak relocations do not keep their target and are not followed.
+Function metadata (pc tables, funcdata such as `gclocals·…` and stack objects) is marked reachable by
+the linker as auxiliary symbols of the function rather than through relocations; the dump records
+these as `aux` edges, so that metadata is counted with its function (without them, 0.89 MB of
+testdata/cli looked unreferenced). bss takes no space in the file and counts zero.
+
+The keep-all-methods fallback of reflection is not an edge: `bloat` reports the methods kept only by
+it (`R` in the dump) and what only they retain, and `go-treeshake plan` measures template names by
+building (`template_name_costs`).
+
+wasmshake's `bloat` command (twiggy-style dominators for wasm) suggested this. Its large reductions
+come from removing code that profiling runs did not execute (fail-stop with a trap), which
+go-treeshake does not do; its static techniques are already covered for Go binaries: indirect calls
+are pruned by method name and signature by the linker, and the wasm data section already omits runs
+of zeros.
+
 ## Working on binaries alone (`inspect`, `patch`)
 
 Without the sources (`internal/binfmt`):
@@ -368,7 +391,7 @@ used through `GODEBUG=inittrace=1` (`go-treeshake inittrace`).
 ```
 cmd/go-treeshake          CLI (also the toolexec shim)
 internal/toolchain    building the patched linker, running go build
-internal/graph        reachability graph, live / dead variables
+internal/graph        reachability graph, live / dead variables, dominator tree and retained sizes (bloat)
 internal/purity       SSA effect analysis and the standard library knowledge base
 internal/analyze      rounds, rewriting, post-check
 internal/fmtspec      fmt specialization
