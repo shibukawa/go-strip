@@ -75,6 +75,10 @@ func TestSummaries(t *testing.T) {
 	check("ptrPtrCaller", false, "gNode")
 	check("sliceCaller", false, "gNode")
 	check("ifaceCaller", false, "gNode")
+	check("tupleParts", false)
+	check("tupleChain", false)
+	check("tupleGlobal", false, "gNode")
+	check("retParamWrite", false, "gNode")
 	check("gated", true)
 	check("gatedPositive", true)
 	// flag.String registers into flag.CommandLine: a live-state write.

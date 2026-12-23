@@ -87,9 +87,21 @@ type Summary struct {
 	WritesFreeVar   []bool
 	CallsParam      []bool // invokes the function value passed as param i
 	CallsFreeVar    []bool
-	RetParam        []bool // result may point into memory reachable from param i
-	RetFreeVar      []bool // result may point into memory reachable from free var i
-	RetGlobals      map[*ssa.Global]bool
+	// RetParam[i]: the result may point directly into memory reachable
+	// from param i (not only through objects the function created; those
+	// hold what the arguments reach, see applyCallee).
+	RetParam   []bool
+	RetFreeVar []bool // result may point into memory reachable from free var i
+	// RetGlobals: the result may point directly into the global's memory;
+	// RetGlobalsDeep: memory reachable from the result may (a superset).
+	RetGlobals     map[*ssa.Global]bool
+	RetGlobalsDeep map[*ssa.Global]bool
+	// RetParamAt and RetGlobalsAt are RetParam and RetGlobals per result,
+	// for functions with several results: of (n *NumberNode, err error),
+	// only err may be strconv.ErrSyntax. Nil for a single result.
+	RetParamAt       [][]bool
+	RetGlobalsAt     []map[*ssa.Global]bool
+	RetGlobalsDeepAt []map[*ssa.Global]bool
 	// Unknown, if non-empty, means the function may do anything; it is the
 	// reason (for diagnostics).
 	Unknown string
@@ -102,11 +114,12 @@ type Summary struct {
 }
 
 func newSummary(fn *ssa.Function) *Summary {
-	return &Summary{
+	s := &Summary{
 		Fn:              fn,
 		WritesGlobals:   map[*ssa.Global]bool{},
 		ReadsGlobals:    map[*ssa.Global]bool{},
 		RetGlobals:      map[*ssa.Global]bool{},
+		RetGlobalsDeep:  map[*ssa.Global]bool{},
 		OpaqueCalls:     map[*ssa.Function]bool{},
 		WritesParam:     make([]bool, len(fn.Params)),
 		WritesParamDeep: make([]bool, len(fn.Params)),
@@ -116,11 +129,32 @@ func newSummary(fn *ssa.Function) *Summary {
 		CallsFreeVar:    make([]bool, len(fn.FreeVars)),
 		RetFreeVar:      make([]bool, len(fn.FreeVars)),
 	}
+	if n := fn.Signature.Results().Len(); n > 1 {
+		for range n {
+			s.RetParamAt = append(s.RetParamAt, make([]bool, len(fn.Params)))
+			s.RetGlobalsAt = append(s.RetGlobalsAt, map[*ssa.Global]bool{})
+			s.RetGlobalsDeepAt = append(s.RetGlobalsDeepAt, map[*ssa.Global]bool{})
+		}
+	}
+	return s
 }
 
 // size is a monotone measure used to detect fixpoint convergence.
 func (s *Summary) size() int {
-	n := len(s.WritesGlobals) + len(s.ReadsGlobals) + len(s.RetGlobals) + len(s.OpaqueCalls)
+	n := len(s.WritesGlobals) + len(s.ReadsGlobals) + len(s.RetGlobals) + len(s.RetGlobalsDeep) + len(s.OpaqueCalls)
+	for _, m := range s.RetGlobalsAt {
+		n += len(m)
+	}
+	for _, m := range s.RetGlobalsDeepAt {
+		n += len(m)
+	}
+	for _, bs := range s.RetParamAt {
+		for _, b := range bs {
+			if b {
+				n++
+			}
+		}
+	}
 	for _, bs := range [][]bool{s.WritesParam, s.WritesParamDeep, s.WritesFreeVar, s.CallsParam, s.CallsFreeVar, s.RetParam, s.RetFreeVar} {
 		for _, b := range bs {
 			if b {
@@ -318,9 +352,12 @@ type funcAnalysis struct {
 	s        *Summary
 	locs     map[ssa.Value]locset
 	contents map[obj]locset
-	fields   map[obj][]obj // base object -> field objects seen
-	changed  bool
-	cur      ssa.Instruction
+	// parts: per-component locations of tuple-valued call results whose
+	// callee summary has them (Summary.RetParamAt); Extract uses them.
+	parts   map[ssa.Value][]locset
+	fields  map[obj][]obj // base object -> field objects seen
+	changed bool
+	cur     ssa.Instruction
 }
 
 func (fa *funcAnalysis) unknown(format string, args ...any) {
@@ -584,13 +621,35 @@ func (fa *funcAnalysis) run() {
 		}
 		for _, instr := range b.Instrs {
 			if r, ok := instr.(*ssa.Return); ok {
-				for _, v := range r.Results {
-					for o := range fa.reach(fa.loc(v)) {
+				for idx, v := range r.Results {
+					// What the result points to directly. Memory
+					// reachable only through objects this function
+					// created (newChain returning &ChainNode{Node: n})
+					// is covered at the call site: the result object
+					// is fresh there and holds everything reachable
+					// from the arguments, and RetGlobalsDeep.
+					direct := fa.loc(v)
+					for o := range direct {
 						switch o.k {
 						case kParam:
 							fa.s.RetParam[o.i] = true
+							if fa.s.RetParamAt != nil {
+								fa.s.RetParamAt[idx][o.i] = true
+							}
 						case kGlobal:
 							fa.s.RetGlobals[o.g] = true
+							if fa.s.RetGlobalsAt != nil {
+								fa.s.RetGlobalsAt[idx][o.g] = true
+							}
+						}
+					}
+					for o := range fa.reach(direct) {
+						switch o.k {
+						case kGlobal:
+							fa.s.RetGlobalsDeep[o.g] = true
+							if fa.s.RetGlobalsDeepAt != nil {
+								fa.s.RetGlobalsDeepAt[idx][o.g] = true
+							}
 						case kFreeVar:
 							fa.s.RetFreeVar[o.i] = true
 						case kUnknown:
@@ -655,7 +714,11 @@ func (fa *funcAnalysis) instr(instr ssa.Instruction) {
 	case *ssa.TypeAssert:
 		fa.flow(in, fa.loc(in.X))
 	case *ssa.Extract:
-		fa.flow(in, fa.loc(in.Tuple))
+		if ps, ok := fa.parts[in.Tuple]; ok && in.Index < len(ps) {
+			fa.flow(in, ps[in.Index])
+		} else {
+			fa.flow(in, fa.loc(in.Tuple))
+		}
 	case *ssa.MakeInterface:
 		fa.flow(in, fa.loc(in.X))
 		fa.flow(in, locset{obj{k: kFresh, site: in}: {}})
@@ -1180,6 +1243,13 @@ func (fa *funcAnalysis) dynamicResult(args []locset, result ssa.Value) {
 	}
 }
 
+// tupleSite is the allocation site standing for what a callee created and
+// returned as component i of a tuple result.
+type tupleSite struct {
+	v ssa.Value
+	i int
+}
+
 // canHoldPointers reports whether the memory referenced by a value of type t
 // can contain pointers (e.g. false for []rune, *int, string).
 func canHoldPointers(t types.Type) bool {
@@ -1308,7 +1378,53 @@ func (fa *funcAnalysis) applyCallee(callee *ssa.Function, closure *ssa.MakeClosu
 		for g := range s.RetGlobals {
 			inner.add(obj{k: kGlobal, g: g})
 		}
+		for g := range s.RetGlobalsDeep {
+			inner.add(obj{k: kGlobal, g: g})
+		}
 		fa.flow(result, ret)
+		if s.RetParamAt != nil {
+			// Per component: an object of its own standing for what
+			// the callee created (holding what the arguments reach and
+			// the globals reachable from that result), and what the
+			// component may point to directly.
+			if fa.parts == nil {
+				fa.parts = map[ssa.Value][]locset{}
+			}
+			ps := fa.parts[result]
+			for len(ps) < len(s.RetParamAt) {
+				ps = append(ps, locset{})
+			}
+			fa.parts[result] = ps
+			tuple, _ := result.Type().(*types.Tuple)
+			for idx := range s.RetParamAt {
+				own := obj{k: kFresh, site: tupleSite{result, idx}}
+				part := locset{own: {}}
+				if tuple != nil && idx < tuple.Len() && canHoldPointers(tuple.At(idx).Type()) {
+					contents := locset{}
+					contents.addAll(all)
+					for g := range s.RetGlobalsDeepAt[idx] {
+						contents.add(obj{k: kGlobal, g: g})
+					}
+					fa.storeInto(locset{own: {}}, contents)
+				}
+				for i, rp := range s.RetParamAt[idx] {
+					if rp && i < len(args) {
+						part.addAll(fa.reach(args[i]))
+					}
+				}
+				for g := range s.RetGlobalsAt[idx] {
+					part.add(obj{k: kGlobal, g: g})
+				}
+				for i, rf := range s.RetFreeVar {
+					if rf && i < len(bind) {
+						part.addAll(bind[i])
+					}
+				}
+				if ps[idx].addAll(part) {
+					fa.changed = true
+				}
+			}
+		}
 		if canHoldPointers(result.Type()) {
 			fa.storeInto(locset{site: {}}, inner)
 		}
