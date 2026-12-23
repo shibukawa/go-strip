@@ -56,6 +56,32 @@ standard library with its own `go/parser` and `go/types`; it stops with an expla
 builds a patched copy of the linker from your GOROOT into your user cache directory
 (`~/.cache/go-treeshake` on Linux); this takes a few seconds once.
 
+### In a Docker build
+
+Each release is published as an image that carries only the binary (statically linked, linux/amd64
+and linux/arm64), `ghcr.io/shibukawa/go-treeshake`. Copy it into the build stage of a multi-stage
+Dockerfile:
+
+```dockerfile
+FROM golang:1.27 AS build
+COPY --from=ghcr.io/shibukawa/go-treeshake:v0.1.2 /go-treeshake /usr/local/bin/go-treeshake
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+# The cache mount keeps the go build cache and go-treeshake's patched linker between builds.
+RUN --mount=type=cache,target=/root/.cache \
+    CGO_ENABLED=0 go-treeshake build -ldflags="-s -w" -trimpath -o /out/app ./cmd/app
+
+FROM gcr.io/distroless/static-debian12
+COPY --from=build /out/app /app
+ENTRYPOINT ["/app"]
+```
+
+Tags: `vX.Y.Z` (and `X.Y.Z`, `X.Y`) for each release, `latest` for the newest. The images are built with
+Go 1.27, so they work in build stages with Go 1.27 or older; for a newer Go, use `go install` in the build
+stage until an image built with it is published.
+
 ## Usage
 
 ### As a replacement for `go build`

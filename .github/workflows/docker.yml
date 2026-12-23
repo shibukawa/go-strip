@@ -1,0 +1,69 @@
+name: docker
+
+# When a release tag (vX.Y.Z) is pushed: builds the image that carries the
+# go-treeshake binary (Dockerfile) for linux/amd64 and linux/arm64 and
+# publishes it to ghcr.io/<owner>/go-treeshake as vX.Y.Z, X.Y.Z, X.Y and
+# latest. Before publishing, the multi-stage example of the README is built
+# with the image and the program it produces is run.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Image name
+        id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ${{ steps.name.outputs.image }}
+          tags: |
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.description=go-treeshake binary (static, linux), to COPY into a Go build stage
+      # Check the image before publishing: build it for the runner, build the
+      # README's multi-stage example with it and run the result.
+      - name: Build for the check
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: go-treeshake:check
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Multi-stage example
+        run: |
+          docker run --rm go-treeshake:check help 2>&1 | head -3 || true
+          # The default builder (docker driver) sees the image just loaded.
+          docker buildx build --builder default --load -t example:check \
+            --build-arg TREESHAKE_IMAGE=go-treeshake:check \
+            -f .github/docker-example/Dockerfile testdata
+          out=$(docker run --rm example:check -name gopher -n 2)
+          echo "$out"
+          echo "$out" | grep -q "hello gopher #1"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
