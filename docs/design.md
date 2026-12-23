@@ -205,6 +205,9 @@ name. `-template` therefore examines every reachable way of creating a template 
   bound of what the pattern can select. Extra files only add names. A file selected only this way that
   does not parse as a template is skipped, because `ParseFS` fails on it and defines nothing. Both are
   printed as `note:`
+* `Parse(string(b))` where `b` is assigned once from `fsys.ReadFile(name)` or `fs.ReadFile(fsys, name)` of
+  such an embed.FS (`testdata/tmplread`): that file if `name` is constant, every embedded file as an
+  upper bound otherwise (files that are not templates are skipped the same way)
 * `ParseFiles`, `ParseGlob`, `AddParseTree`, `Parse` of a run-time string, method values of `Parse`,
   ... make it refuse, with the reason (`testdata/tmpldyn`)
 

@@ -21,7 +21,7 @@ cgo=""
 if [ "$(go env CGO_ENABLED)" = 1 ] && command -v "$(go env CC)" > /dev/null 2>&1; then
 	cgo="cgodemo cgodemo:icf"
 fi
-for pv in $cgo hello linkname httpjson cli tlsdemo imagedemo fmtcases tmpl tmpldyn tmplfs rpcdemo rpcmiss icfdemo hello:fmt cli:fmt fmtcases:fmt cli:template tmpl:template tmpldyn:template tmplfs:template rpcdemo:reflect rpcmiss:reflect tmpldyn:reflect hello:runtime rpcdemo:runtime icfdemo:icf cli:icf httpjson:icf rpcdemo:icf cli:all rpcdemo:all hello:default cli:default rpcdemo:default tmpl:default icfdemo:default; do
+for pv in $cgo hello linkname httpjson cli tlsdemo imagedemo fmtcases tmpl tmpldyn tmplfs tmplread rpcdemo rpcmiss icfdemo hello:fmt cli:fmt fmtcases:fmt cli:template tmpl:template tmpldyn:template tmplfs:template tmplread:template rpcdemo:reflect rpcmiss:reflect tmpldyn:reflect hello:runtime rpcdemo:runtime icfdemo:icf cli:icf httpjson:icf rpcdemo:icf cli:all rpcdemo:all hello:default cli:default rpcdemo:default tmpl:default icfdemo:default; do
 	# Specializations are on by default: the plain variant turns them all
 	# off (initializer removal only); the others enable one at a time.
 	none="-no-fmt -no-template -no-reflect -no-runtime -no-icf"

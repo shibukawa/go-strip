@@ -131,6 +131,9 @@ type Report struct {
 	// ReflectRoots are the root causes among ReflectMethodUsers; the
 	// others are only present because of the keep-all-methods fallback.
 	ReflectRoots []string `json:"reflect_roots,omitempty"`
+	// ReflectKeepAllBytes estimates what reflection's keep-all-methods
+	// fallback costs when it stays (bytes only it keeps, from the graph).
+	ReflectKeepAllBytes int64 `json:"reflect_keep_all_bytes,omitempty"`
 
 	// state for BuildTest / BuildVariant
 	st *runState
@@ -503,6 +506,9 @@ func Run(opt Options) (*Report, error) {
 			return nil, err
 		}
 		rep.ReflectApplied = true
+	}
+	if !rep.ReflectApplied && len(rep.ReflectRoots) > 0 && lastGraph != nil {
+		rep.ReflectKeepAllBytes = lastGraph.NewRetention().RetainedBy(func(s *graph.Sym) bool { return s.ReflectOnly })
 	}
 	for p := range files {
 		rep.OverlayFiles = append(rep.OverlayFiles, p)
