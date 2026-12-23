@@ -258,8 +258,8 @@ jobs:
 * panic する初期化子（不正な定数に対する `regexp.MustCompile` など）を消すと、その panic も起きなくなります。そうした項目には
   プランファイルで `may panic` が付き、初期化子が決定的なら `go-treeshake test` で検証します。
 * 同一コードの畳み込みは、まとめられた関数についてトレースバックの表示を変えます（名前と行番号が残した関数のものになる。呼び出しの
-  連なりは変わらない）。また、それらの `reflect.Value.Pointer` が等しくなります。内部リンクした amd64 と arm64 の実行ファイルでだけ行い
-  （標準ライブラリ以外の cgo パッケージや `-linkmode=external` による外部リンク、wasm、共有ライブラリ、プラグインでは行わない）、runtime と FIPS 140 モジュールの関数はまとめません。`-no-icf` で無効にできます。
+  連なりは変わらない）。また、それらの `reflect.Value.Pointer` が等しくなります。amd64 と arm64 の実行ファイル（内部リンク・外部リンクとも）でだけ行い
+  （wasm、共有ライブラリ、プラグインでは行わない）、runtime と FIPS 140 モジュールの関数はまとめません。`-no-icf` で無効にできます。
 * リフレクションの許可リストは、静的解析と実行時の安全網を組み合わせたものです。詳しくは
   [docs/design.ja.md](docs/design.ja.md#リフレクションの全メソッド保持-reflect) を参照してください。
 * 実行時の動作は Linux（ELF）、WebAssembly（Node.js）、CI（`.github/workflows/verify.yml`）で Windows（PE）と macOS（Mach-O）で

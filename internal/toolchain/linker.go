@@ -34,6 +34,8 @@ const (
 	// In cmd/link/internal/ld/main.go.
 	anchorLinksetup   = "\tctxt.linksetup()\n"
 	anchorTextaddress = "\tctxt.textaddress()\n"
+	// In cmd/link/internal/ld/data.go.
+	anchorExtreloc = "func extreloc("
 	// When reflection may call any exported method ("reflectSeen"), the
 	// linker keeps exported methods of every type used in interfaces. The
 	// patch lets an allowlist restrict that to selected receiver types.
@@ -70,11 +72,17 @@ func PatchedLinker() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	dataPath := filepath.Join(filepath.Dir(deadcodePath), "data.go")
+	dataOrig, err := os.ReadFile(dataPath)
+	if err != nil {
+		return "", err
+	}
 	h := sha256.New()
 	h.Write([]byte(version))
 	h.Write([]byte(goroot))
 	h.Write(orig)
 	h.Write(mainOrig)
+	h.Write(dataOrig)
 	h.Write([]byte(dumpSource))
 	key := hex.EncodeToString(h.Sum(nil))[:16]
 
@@ -116,6 +124,13 @@ func PatchedLinker() (string, error) {
 	}
 	mainSrc = strings.Replace(mainSrc, anchorLinksetup, anchorLinksetup+"\tgotreeshakeICFTextp(ctxt)\n", 1)
 	mainSrc = strings.Replace(mainSrc, anchorTextaddress, anchorTextaddress+"\tgotreeshakeICFAlias(ctxt)\n", 1)
+	// With external linking, relocations the host linker resolves name the
+	// function kept instead of a copy (which has no symbol table entry).
+	dataSrc := string(dataOrig)
+	if strings.Count(dataSrc, anchorExtreloc) != 1 {
+		return "", fmt.Errorf("cannot patch %s: anchors not found (unsupported Go version %s?)", dataPath, version)
+	}
+	dataSrc = strings.Replace(dataSrc, anchorExtreloc, "func gotreeshakeExtreloc0(", 1)
 
 	src = strings.Replace(src, reflectLine, "if gotreeshakeMarkMethod(&d, m, d.reflectSeen && (m.isExported() || d.dynlink), d.ifaceMethod[m.m] || d.genericIfaceMethod[m.m.name]) {", 1)
 
@@ -129,6 +144,10 @@ func PatchedLinker() (string, error) {
 	defer os.RemoveAll(work)
 	patched := filepath.Join(work, "deadcode.go")
 	patchedMain := filepath.Join(work, "main.go")
+	patchedData := filepath.Join(work, "data.go")
+	if err := os.WriteFile(patchedData, []byte(dataSrc), 0o644); err != nil {
+		return "", err
+	}
 	if err := os.WriteFile(patchedMain, []byte(mainSrc), 0o644); err != nil {
 		return "", err
 	}
@@ -142,6 +161,7 @@ func PatchedLinker() (string, error) {
 	ov := map[string]map[string]string{"Replace": {
 		deadcodePath: patched,
 		mainPath:     patchedMain,
+		dataPath:     patchedData,
 		filepath.Join(filepath.Dir(deadcodePath), "gotreeshake_dump.go"): dump,
 	}}
 	ovData, _ := json.Marshal(ov)

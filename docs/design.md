@@ -276,9 +276,10 @@ one. In the patched linker, at the end of dead code elimination (`gotreeshakeICF
   only change what tracebacks show.
 * **What is excluded.** The runtime and its low-level packages (the linker and the runtime find some of
   their functions by name), the FIPS 140 module and functions it references (its code is checked as
-  linked), special funcIDs, cgo exports. Only amd64 and arm64 executables linked internally (not shared
-  libraries, plugins, dynamic linking; not external linking either, where the host linker resolves
-  relocations against the symbol table, in which the copies have no entry).
+  linked), special funcIDs, cgo exports. Only amd64 and arm64 executables (not shared libraries, plugins,
+  dynamic linking). With external linking, the relocations handed to the host linker name symbols of
+  the symbol table, where the copies have no entry: `extreloc` (cmd/link/internal/ld/data.go) is
+  wrapped to name the function kept instead (same address).
 * **How.** A copy stays reachable and references to it are not rewritten: rewriting means converting
   the referring symbols to external symbols, which loses the flags of the object file (an itab is no
   longer laid out as an itab, a type descriptor no longer in typelinks; the first version did this and

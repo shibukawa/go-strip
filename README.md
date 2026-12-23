@@ -277,9 +277,8 @@ How each of these is decided is described in [docs/design.md](docs/design.md).
   them when the initializer is deterministic.
 * Identical code folding changes what tracebacks show for the functions folded (their name and lines are
   those of the function kept; the call chain is unchanged) and makes their `reflect.Value.Pointer`
-  equal. It is implemented for amd64 and arm64 executables linked internally (not with external linking, which
-cgo packages outside the standard library or `-linkmode=external` select, nor for wasm, shared libraries
-or plugins), and
+  equal. It is implemented for amd64 and arm64 executables, linked internally or externally (not for wasm,
+shared libraries or plugins), and
   never folds functions of the runtime or the FIPS 140 module. `-no-icf` turns it off.
 * The reflection allowlist combines static analysis with run-time safety nets; see
   [docs/design.md](docs/design.md#reflection-allowlist--reflect).
