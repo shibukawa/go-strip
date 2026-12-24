@@ -1,7 +1,0 @@
-.git
-.github
-testdata
-test
-docs
-scripts
-**/*_test.go
