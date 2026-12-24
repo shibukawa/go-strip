@@ -43,6 +43,14 @@ jobs:
           tags: go-treeshake:check
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Version recorded in the binary
+        run: |
+          id=$(docker create go-treeshake:check)
+          docker cp "$id:/go-treeshake" "$RUNNER_TEMP/go-treeshake"
+          docker rm "$id"
+          docker run --rm -v "$RUNNER_TEMP:/x" golang:1.27 go version -m /x/go-treeshake | tee "$RUNNER_TEMP/buildinfo.txt"
+          # The module version must be the tag (not "(devel)" or "+dirty").
+          awk -v v="$GITHUB_REF_NAME" '$1 == "mod" && $2 == "github.com/shibukawa/go-treeshake" && $3 == v { ok = 1 } END { exit !ok }' "$RUNNER_TEMP/buildinfo.txt"
       - name: Multi-stage example
         run: |
           docker run --rm go-treeshake:check help 2>&1 | head -3 || true
